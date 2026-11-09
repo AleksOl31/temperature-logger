@@ -1,0 +1,64 @@
+cmake_minimum_required(VERSION 3.24)
+project(temperature_logger LANGUAGES C ASM)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(TL_BUILD_FIRMWARE "Собрать прошивку STM32" OFF)
+
+add_library(tl_model STATIC App/src/channel_model.c App/src/app.c)
+target_include_directories(tl_model PUBLIC App/include)
+target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+if(NOT TL_BUILD_FIRMWARE)
+  enable_testing()
+  add_executable(channel_model_test tests/host/channel_model_test.c)
+  target_link_libraries(channel_model_test PRIVATE tl_model)
+  add_test(NAME channel_model COMMAND channel_model_test)
+  return()
+endif()
+
+target_compile_definitions(tl_model PRIVATE TL_TARGET_STM32 STM32F446xx USE_HAL_DRIVER)
+target_include_directories(tl_model PRIVATE Inc Drivers/STM32F4xx_HAL_Driver/Inc
+  Drivers/CMSIS/Include Drivers/CMSIS/Device/ST/STM32F4xx/Include)
+target_compile_options(tl_model PRIVATE
+  -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffunction-sections -fdata-sections)
+
+set(TL_HAL_SOURCES
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_cortex.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_dma.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_dma_ex.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash_ex.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_gpio.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pwr.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pwr_ex.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_rcc.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_rcc_ex.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim_ex.c
+  Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_uart.c)
+
+add_executable(temperature_logger.elf
+  Src/main.c Src/gpio.c Src/tim.c Src/usart.c Src/stm32f4xx_hal_msp.c Src/stm32f4xx_it.c
+  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s ${TL_HAL_SOURCES})
+target_link_libraries(temperature_logger.elf PRIVATE tl_model)
+target_include_directories(temperature_logger.elf PRIVATE
+  Inc App/include Drivers/STM32F4xx_HAL_Driver/Inc
+  Drivers/CMSIS/Include Drivers/CMSIS/Device/ST/STM32F4xx/Include)
+target_compile_definitions(temperature_logger.elf PRIVATE STM32F446xx USE_HAL_DRIVER TL_TARGET_STM32)
+target_compile_options(temperature_logger.elf PRIVATE
+  -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffunction-sections -fdata-sections
+  -Wall -Wextra -Wpedantic)
+target_link_options(temperature_logger.elf PRIVATE
+  -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
+  -T${CMAKE_SOURCE_DIR}/STM32F446RETX_FLASH.ld -Wl,--gc-sections -Wl,-Map=${CMAKE_BINARY_DIR}/temperature_logger.map
+  --specs=nano.specs --specs=nosys.specs)
+add_custom_command(TARGET temperature_logger.elf POST_BUILD
+  COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:temperature_logger.elf> ${CMAKE_BINARY_DIR}/temperature_logger.hex
+  COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:temperature_logger.elf> ${CMAKE_BINARY_DIR}/temperature_logger.bin
+  COMMAND ${CMAKE_SIZE} $<TARGET_FILE:temperature_logger.elf>
+  VERBATIM)

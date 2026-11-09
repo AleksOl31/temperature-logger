@@ -1,0 +1,9 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {"name":"host-debug","displayName":"Host Debug","generator":"Ninja","binaryDir":"${sourceDir}/build/host-debug","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug","TL_BUILD_FIRMWARE":"OFF","CMAKE_C_COMPILER":"C:/msys64/ucrt64/bin/gcc.exe"}},
+    {"name":"nucleo-debug","displayName":"Nucleo-F446RE Debug","generator":"Ninja","binaryDir":"${sourceDir}/build/nucleo-debug","toolchainFile":"${sourceDir}/cmake/toolchains/arm-none-eabi-gcc.cmake","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug","TL_BUILD_FIRMWARE":"ON"}}
+  ],
+  "buildPresets": [{"name":"host-debug","configurePreset":"host-debug"},{"name":"nucleo-debug","configurePreset":"nucleo-debug"}],
+  "testPresets": [{"name":"host-debug","configurePreset":"host-debug","output":{"outputOnFailure":true}}]
+}

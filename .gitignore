@@ -1,0 +1,16 @@
+build/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+*.elf
+*.hex
+*.bin
+*.map
+*.o
+*.d
+*.dep
+*.log
+.vscode/ipch/
+.vscode/*.db
+.vscode/local-*.json

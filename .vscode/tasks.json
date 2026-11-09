@@ -1,0 +1,10 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {"label":"CMake: host-debug","type":"shell","command":"cmake","args":["--preset","host-debug"]},
+    {"label":"Build: host-debug","type":"shell","command":"cmake","args":["--build","--preset","host-debug"],"dependsOn":"CMake: host-debug"},
+    {"label":"Test: host-debug","type":"shell","command":"ctest","args":["--preset","host-debug"],"dependsOn":"Build: host-debug"},
+    {"label":"CMake: nucleo-debug","type":"shell","command":"cmake","args":["--preset","nucleo-debug"]},
+    {"label":"Build: nucleo-debug","type":"shell","command":"cmake","args":["--build","--preset","nucleo-debug"],"dependsOn":"CMake: nucleo-debug"}
+  ]
+}

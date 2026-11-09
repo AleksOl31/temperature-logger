@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Nucleo-F446RE (ST-LINK)",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "stlink",
+      "executable": "${workspaceFolder}/build/nucleo-debug/temperature_logger.elf",
+      "device": "STM32F446RE",
+      "interface": "swd",
+      "runToEntryPoint": "main",
+      "gdbPath": "${env:ARM_NONE_EABI_GDB}",
+      "serverpath": "${env:STM32_STLINK_GDB_SERVER}"
+    }
+  ]
+}

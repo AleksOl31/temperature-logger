@@ -1,0 +1,13 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+set(TL_ARM_GCC_BIN "C:/ST/STM32CubeIDE_1.13.2/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.gnu-tools-for-stm32.12.3.rel1.win32_1.0.200.202406191623/tools/bin" CACHE PATH "Каталог GNU Tools for STM32")
+set(CMAKE_C_COMPILER "${TL_ARM_GCC_BIN}/arm-none-eabi-gcc.exe")
+set(CMAKE_ASM_COMPILER "${TL_ARM_GCC_BIN}/arm-none-eabi-gcc.exe")
+set(CMAKE_OBJCOPY "${TL_ARM_GCC_BIN}/arm-none-eabi-objcopy.exe" CACHE FILEPATH "")
+set(CMAKE_SIZE "${TL_ARM_GCC_BIN}/arm-none-eabi-size.exe" CACHE FILEPATH "")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
