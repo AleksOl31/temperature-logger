@@ -8,7 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TL_BUILD_FIRMWARE "Собрать прошивку STM32" OFF)
 
-add_library(tl_model STATIC App/src/channel_model.c App/src/app.c)
+add_library(tl_model STATIC App/src/channel_model.c App/src/app.c App/src/microsecond_time.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
 

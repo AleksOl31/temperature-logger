@@ -20,8 +20,13 @@ cmake --build --preset nucleo-debug
 ```
 
 `nucleo-debug` выдаёт ELF, HEX, BIN и отчёт `arm-none-eabi-size`. Для аппаратной
-отладки установить расширение Cortex-Debug и задать `ARM_NONE_EABI_GDB` и
+отладки установлено расширение Cortex-Debug. Перед запуском конфигурации
+`Nucleo-F446RE (ST-LINK)` в VS Code задать `ARM_NONE_EABI_GDB` и
 `STM32_STLINK_GDB_SERVER` как пути к установленным GDB и ST-LINK GDB server.
+
+TIM2 предоставляет независимый от прикладного кода интерфейс
+`tl_microseconds_now()` / `tl_microseconds_elapsed()` для будущего 1-Wire. Счётчик
+имеет разрешение 1 мкс и переполняется примерно раз в 71 минуту 35 секунд.
 
 Структура: `Src`/`Inc` — генерируемый CubeMX HAL-каркас, `Drivers` — локальная копия
 STM32Cube F4, `App` — тестируемая логика, `tests/host` — host-тесты, `docs` —
