@@ -8,7 +8,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TL_BUILD_FIRMWARE "Собрать прошивку STM32" OFF)
 
-add_library(tl_model STATIC App/src/channel_model.c App/src/app.c App/src/microsecond_time.c)
+add_library(tl_model STATIC
+  App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
+  App/src/onewire_bus.c App/src/ds18b20.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
@@ -17,6 +19,11 @@ if(NOT TL_BUILD_FIRMWARE)
   add_executable(channel_model_test tests/host/channel_model_test.c)
   target_link_libraries(channel_model_test PRIVATE tl_model)
   add_test(NAME channel_model COMMAND channel_model_test)
+  add_executable(ds18b20_test tests/host/ds18b20_test.c tests/host/onewire_fake.c)
+  target_link_libraries(ds18b20_test PRIVATE tl_model)
+  target_include_directories(ds18b20_test PRIVATE tests/host)
+  target_compile_options(ds18b20_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME ds18b20 COMMAND ds18b20_test)
   return()
 endif()
 
@@ -44,7 +51,7 @@ set(TL_HAL_SOURCES
 
 add_executable(temperature_logger.elf
   Src/main.c Src/gpio.c Src/tim.c Src/usart.c Src/stm32f4xx_hal_msp.c Src/stm32f4xx_it.c
-  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s ${TL_HAL_SOURCES})
+  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s App/src/onewire_stm32.c ${TL_HAL_SOURCES})
 target_link_libraries(temperature_logger.elf PRIVATE tl_model)
 target_include_directories(temperature_logger.elf PRIVATE
   Inc App/include Drivers/STM32F4xx_HAL_Driver/Inc

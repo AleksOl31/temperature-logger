@@ -1,0 +1,122 @@
+#ifndef TL_DS18B20_H
+#define TL_DS18B20_H
+
+#include "onewire_bus.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+enum {
+    TL_DS18B20_ROM_SIZE = 8U,
+    TL_DS18B20_SCRATCHPAD_SIZE = 9U,
+    TL_DS18B20_MAX_DEVICES = 10U,
+    TL_DS18B20_DEFAULT_SAMPLE_PERIOD_MS = 1000U,
+    TL_DS18B20_DEFAULT_CONVERSION_TIME_MS = 750U,
+    TL_DS18B20_DEFAULT_CONVERSION_TIMEOUT_MS = 800U,
+    TL_DS18B20_DEFAULT_DISCOVERY_PERIOD_MS = 5000U
+};
+
+typedef struct {
+    uint8_t bytes[TL_DS18B20_ROM_SIZE];
+} TlDs18b20Rom;
+
+typedef enum {
+    TL_DS18B20_STATUS_NONE = 0,
+    TL_DS18B20_STATUS_OK,
+    TL_DS18B20_STATUS_NOT_PRESENT,
+    TL_DS18B20_STATUS_BUS_ERROR,
+    TL_DS18B20_STATUS_ROM_CRC_ERROR,
+    TL_DS18B20_STATUS_SCRATCHPAD_CRC_ERROR,
+    TL_DS18B20_STATUS_OUT_OF_RANGE,
+    TL_DS18B20_STATUS_CONVERSION_TIMEOUT,
+    TL_DS18B20_STATUS_DEVICE_LIMIT
+} TlDs18b20Status;
+
+typedef struct {
+    TlDs18b20Rom rom;
+    int16_t temperature_x100;
+    uint32_t measurement_timestamp_ms;
+    bool registered;
+    bool present;
+    bool measurement_valid;
+    bool has_valid_measurement;
+    TlDs18b20Status status;
+} TlDs18b20Device;
+
+typedef struct {
+    uint32_t sample_period_ms;
+    uint32_t conversion_time_ms;
+    uint32_t conversion_timeout_ms;
+    uint32_t discovery_period_ms;
+    uint32_t discovery_retry_ms;
+    uint8_t search_bits_per_poll;
+} TlDs18b20Config;
+
+typedef struct {
+    uint32_t completed_discovery_cycles;
+    uint32_t bus_errors;
+    uint32_t rom_crc_errors;
+    uint32_t scratchpad_crc_errors;
+    uint32_t out_of_range_errors;
+    uint32_t conversion_timeouts;
+    uint32_t overflow_events;
+    bool discovery_in_progress;
+    bool device_limit_exceeded;
+} TlDs18b20Diagnostics;
+
+typedef enum {
+    TL_DS18B20_IDLE,
+    TL_DS18B20_DISCOVERY_START,
+    TL_DS18B20_DISCOVERY_BITS,
+    TL_DS18B20_CONVERTING,
+    TL_DS18B20_READING
+} TlDs18b20State;
+
+typedef struct {
+    uint8_t rom[TL_DS18B20_ROM_SIZE];
+    uint8_t last_discrepancy;
+    uint8_t last_zero;
+    uint8_t bit_number;
+    uint8_t rom_byte_number;
+    uint8_t rom_byte_mask;
+    uint8_t completed_candidates;
+    bool last_device;
+} TlDs18b20Search;
+
+typedef struct {
+    TlOneWireBus bus;
+    TlDs18b20Config config;
+    TlDs18b20Device devices[TL_DS18B20_MAX_DEVICES];
+    TlDs18b20Rom discovered[TL_DS18B20_MAX_DEVICES];
+    TlDs18b20Search search;
+    TlDs18b20Diagnostics diagnostics;
+    uint32_t next_sample_ms;
+    uint32_t next_discovery_ms;
+    uint32_t conversion_started_ms;
+    uint32_t conversion_ready_ms;
+    uint8_t discovered_count;
+    uint8_t read_slot;
+    bool discovery_requested;
+    bool discovered_overflow;
+    TlDs18b20State state;
+} TlDs18b20Service;
+
+TlDs18b20Config tl_ds18b20_default_config(void);
+uint8_t tl_ds18b20_crc8(const uint8_t *data, uint8_t length);
+bool tl_ds18b20_rom_is_valid(const TlDs18b20Rom *rom);
+bool tl_ds18b20_decode_temperature(const uint8_t scratchpad[TL_DS18B20_SCRATCHPAD_SIZE],
+                                   int16_t *temperature_x100);
+
+bool tl_ds18b20_init(TlDs18b20Service *service, const TlOneWireBus *bus,
+                     const TlDs18b20Config *config, uint32_t now_ms);
+void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms);
+void tl_ds18b20_request_discovery(TlDs18b20Service *service);
+uint8_t tl_ds18b20_present_count(const TlDs18b20Service *service);
+bool tl_ds18b20_get_device(const TlDs18b20Service *service, uint8_t slot,
+                           TlDs18b20Device *device);
+bool tl_ds18b20_find_device(const TlDs18b20Service *service,
+                            const TlDs18b20Rom *rom, TlDs18b20Device *device);
+void tl_ds18b20_get_diagnostics(const TlDs18b20Service *service,
+                                TlDs18b20Diagnostics *diagnostics);
+
+#endif /* TL_DS18B20_H */
