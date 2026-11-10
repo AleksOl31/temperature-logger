@@ -1,0 +1,80 @@
+#include "nextion_protocol.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { printf("%d: %s\n", __LINE__, #x); return false; } } while (0)
+
+static TlNextionEvent events[8];
+static unsigned event_count;
+
+static void on_event(const TlNextionEvent *event, void *context) {
+    (void)context;
+    if (event_count < 8U) events[event_count++] = *event;
+}
+
+static void feed(TlNextionProtocol *protocol, const uint8_t *data, size_t length) {
+    for (size_t index = 0U; index < length; ++index) tl_nextion_rx_isr(protocol, data[index]);
+    tl_nextion_poll(protocol);
+}
+
+static bool test_commands_and_fragments(void) {
+    TlNextionProtocol protocol;
+    static const uint8_t one[] = "TR,C,10\r";
+    static const uint8_t two[] = "\nTR,O,1\r\nTR,Q\r\n";
+    event_count = 0U;
+    tl_nextion_init(&protocol, on_event, NULL);
+    feed(&protocol, one, sizeof(one) - 1U);
+    CHECK(event_count == 0U);
+    feed(&protocol, two, sizeof(two) - 1U);
+    CHECK(event_count == 3U && events[0].kind == TL_NEXTION_EVENT_COUNT &&
+          events[0].value == 10U && events[1].kind == TL_NEXTION_EVENT_OUTPUT &&
+          events[2].kind == TL_NEXTION_EVENT_QUERY);
+    return true;
+}
+
+static bool test_binary_queue_and_overflow(void) {
+    TlNextionProtocol protocol;
+    const TlNextionTxCommand *command;
+    uint8_t ready[] = {0x88U, 0xFFU, 0xFFU, 0xFFU};
+    event_count = 0U;
+    tl_nextion_init(&protocol, on_event, NULL);
+    CHECK(tl_nextion_queue_text(&protocol, "mon.v1.txt=\"23.4\""));
+    command = tl_nextion_current_tx(&protocol);
+    CHECK(command != NULL && command->data[command->length - 1U] == 0xFFU);
+    tl_nextion_mark_tx_started(&protocol);
+    feed(&protocol, ready, sizeof(ready));
+    CHECK(event_count == 1U && events[0].kind == TL_NEXTION_EVENT_READY);
+    feed(&protocol, (const uint8_t[]){0x01U,0xFFU,0xFFU,0xFFU}, 4U);
+    CHECK(protocol.tx_count == 0U);
+    for (unsigned index = 0U; index < TL_NEXTION_RX_CAPACITY + 4U; ++index)
+        tl_nextion_rx_isr(&protocol, 'X');
+    CHECK(protocol.rx_overflows > 0U);
+    return true;
+}
+
+static bool test_page_errors_and_bounded_queue(void) {
+    TlNextionProtocol protocol;
+    uint8_t page[] = {0x66U, 1U, 0xFFU, 0xFFU, 0xFFU};
+    event_count = 0U;
+    tl_nextion_init(&protocol, on_event, NULL);
+    feed(&protocol, page, sizeof(page));
+    CHECK(event_count == 1U && events[0].kind == TL_NEXTION_EVENT_PAGE &&
+          events[0].value == 1U);
+    feed(&protocol, (const uint8_t *)"TR,C,11\r\n", 9U);
+    CHECK(protocol.protocol_errors == 1U && event_count == 1U);
+    for (unsigned index = 0U; index < TL_NEXTION_TX_CAPACITY; ++index) {
+        CHECK(tl_nextion_queue_text(&protocol, "cfg.age.val=0"));
+    }
+    CHECK(!tl_nextion_queue_text(&protocol, "cfg.age.val=0") && protocol.tx_dropped == 1U);
+    tl_nextion_cancel_tx(&protocol);
+    CHECK(protocol.tx_count == 0U && !protocol.tx_waiting_ack);
+    return true;
+}
+
+int main(void) {
+    if (!test_commands_and_fragments() || !test_binary_queue_and_overflow() ||
+        !test_page_errors_and_bounded_queue()) return 1;
+    puts("PASS nextion protocol");
+    return 0;
+}

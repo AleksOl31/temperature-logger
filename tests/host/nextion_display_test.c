@@ -1,0 +1,70 @@
+#include "nextion_display.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { printf("%d: %s\n", __LINE__, #x); return false; } } while (0)
+
+static void put_device(TlDs18b20Service *service, uint8_t slot, uint8_t id,
+                       int16_t temperature, bool present, bool valid, uint32_t stamp) {
+    TlDs18b20Device *device = &service->devices[slot];
+    device->registered = true;
+    device->rom.bytes[0] = 0x28U;
+    device->rom.bytes[1] = id;
+    device->present = present;
+    device->measurement_valid = valid;
+    device->temperature_x100 = temperature;
+    device->measurement_timestamp_ms = stamp;
+}
+
+static bool test_sorted_slots_and_states(void) {
+    TlDs18b20Service service = {0};
+    TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
+    put_device(&service, 0U, 8U, 2345, true, true, 1000U);
+    put_device(&service, 1U, 2U, -55, true, true, 1000U);
+    put_device(&service, 2U, 4U, 0, false, false, 0U);
+    put_device(&service, 3U, 6U, 0, true, false, 0U);
+    tl_nextion_build_display_slots(&service, 2000U, slots);
+    CHECK(slots[0].rom.bytes[1] == 2U && strcmp(slots[0].text, "-0.6") == 0);
+    CHECK(slots[1].rom.bytes[1] == 4U && strcmp(slots[1].text, "ABSENT") == 0);
+    CHECK(slots[2].rom.bytes[1] == 6U && strcmp(slots[2].text, "ERR") == 0);
+    CHECK(slots[3].rom.bytes[1] == 8U && strcmp(slots[3].text, "23.5") == 0);
+    CHECK(slots[4].state == TL_NEXTION_SLOT_EMPTY && strcmp(slots[4].text, "--.-") == 0);
+    return true;
+}
+
+static bool test_stale_and_wrap(void) {
+    TlDs18b20Service service = {0};
+    TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
+    put_device(&service, 0U, 1U, 100, true, true, UINT32_MAX - 10U);
+    tl_nextion_build_display_slots(&service, 3000U, slots);
+    CHECK(slots[0].state == TL_NEXTION_SLOT_STALE && strcmp(slots[0].text, "STALE") == 0);
+    put_device(&service, 0U, 1U, 100, true, true, UINT32_MAX - 1000U);
+    tl_nextion_build_display_slots(&service, 500U, slots);
+    CHECK(slots[0].state == TL_NEXTION_SLOT_OK);
+    return true;
+}
+
+static bool test_ten_devices_in_rom_order(void) {
+    TlDs18b20Service service = {0};
+    TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
+    static const uint8_t unsorted[TL_NEXTION_DISPLAY_SLOTS] =
+        {9U, 1U, 7U, 3U, 8U, 2U, 10U, 5U, 4U, 6U};
+    for (uint8_t index = 0U; index < TL_NEXTION_DISPLAY_SLOTS; ++index) {
+        put_device(&service, index, unsorted[index], (int16_t)(1000 + index), true, true,
+                   100U);
+    }
+    tl_nextion_build_display_slots(&service, 200U, slots);
+    for (uint8_t index = 0U; index < TL_NEXTION_DISPLAY_SLOTS; ++index) {
+        CHECK(slots[index].rom.bytes[1] == index + 1U);
+        CHECK(slots[index].state == TL_NEXTION_SLOT_OK);
+    }
+    return true;
+}
+
+int main(void) {
+    if (!test_sorted_slots_and_states() || !test_stale_and_wrap() ||
+        !test_ten_devices_in_rom_order()) return 1;
+    puts("PASS nextion display");
+    return 0;
+}

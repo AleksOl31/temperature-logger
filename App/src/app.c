@@ -2,6 +2,7 @@
 
 #include "ds18b20.h"
 #include "poll_indicator.h"
+#include "nextion_stm32.h"
 
 #include <stddef.h>
 
@@ -43,6 +44,7 @@ void tl_app_init(void) {
     tl_ds18b20_set_cycle_started_callback(&ds18b20_service,
                                           tl_poll_indicator_cycle_started,
                                           &poll_indicator);
+    tl_nextion_stm32_init(&ds18b20_service, HAL_GetTick());
 #endif
 }
 
@@ -51,6 +53,7 @@ void tl_app_poll(void) {
     tl_ds18b20_poll(&ds18b20_service, HAL_GetTick());
     tl_app_process_diagnostic_requests(&ds18b20_service);
     tl_poll_indicator_poll(&poll_indicator, HAL_GetTick());
+    tl_nextion_stm32_poll(&ds18b20_service, HAL_GetTick());
 #endif
 }
 

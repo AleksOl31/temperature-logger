@@ -17,7 +17,8 @@ endif()
 
 add_library(tl_model STATIC
   App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
-  App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c)
+  App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c
+  App/src/nextion_protocol.c App/src/nextion_display.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(tl_model PRIVATE TL_ENABLE_NUCLEO_LD2=${TL_ENABLE_NUCLEO_LD2_VALUE})
@@ -38,6 +39,14 @@ if(NOT TL_BUILD_FIRMWARE)
   target_include_directories(poll_indicator_test PRIVATE tests/host)
   target_compile_options(poll_indicator_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME poll_indicator COMMAND poll_indicator_test)
+  add_executable(nextion_protocol_test tests/host/nextion_protocol_test.c)
+  target_link_libraries(nextion_protocol_test PRIVATE tl_model)
+  target_compile_options(nextion_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME nextion_protocol COMMAND nextion_protocol_test)
+  add_executable(nextion_display_test tests/host/nextion_display_test.c)
+  target_link_libraries(nextion_display_test PRIVATE tl_model)
+  target_compile_options(nextion_display_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME nextion_display COMMAND nextion_display_test)
   return()
 endif()
 
@@ -65,7 +74,7 @@ set(TL_HAL_SOURCES
 
 add_executable(temperature_logger.elf
   Src/main.c Src/gpio.c Src/tim.c Src/usart.c Src/stm32f4xx_hal_msp.c Src/stm32f4xx_it.c
-  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s App/src/onewire_stm32.c ${TL_HAL_SOURCES})
+  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s App/src/onewire_stm32.c App/src/nextion_stm32.c ${TL_HAL_SOURCES})
 target_link_libraries(temperature_logger.elf PRIVATE tl_model)
 target_include_directories(temperature_logger.elf PRIVATE
   Inc App/include Drivers/STM32F4xx_HAL_Driver/Inc

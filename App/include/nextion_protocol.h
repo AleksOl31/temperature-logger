@@ -1,0 +1,78 @@
+#ifndef TL_NEXTION_PROTOCOL_H
+#define TL_NEXTION_PROTOCOL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    TL_NEXTION_MAX_CHANNELS = 10U,
+    TL_NEXTION_RX_CAPACITY = 192U,
+    TL_NEXTION_FRAME_CAPACITY = 96U,
+    TL_NEXTION_TX_CAPACITY = 8U,
+    TL_NEXTION_TX_COMMAND_CAPACITY = 80U
+};
+
+typedef enum {
+    TL_NEXTION_EVENT_QUERY,
+    TL_NEXTION_EVENT_COUNT,
+    TL_NEXTION_EVENT_NAME,
+    TL_NEXTION_EVENT_TIME,
+    TL_NEXTION_EVENT_OUTPUT,
+    TL_NEXTION_EVENT_READY,
+    TL_NEXTION_EVENT_PAGE,
+    TL_NEXTION_EVENT_ACK,
+    TL_NEXTION_EVENT_ERROR
+} TlNextionEventKind;
+
+typedef struct {
+    TlNextionEventKind kind;
+    uint8_t channel;
+    uint8_t value;
+    uint16_t time[6];
+    uint8_t name[15];
+} TlNextionEvent;
+
+typedef void (*TlNextionEventCallback)(const TlNextionEvent *event, void *context);
+
+typedef struct {
+    uint8_t data[TL_NEXTION_TX_COMMAND_CAPACITY];
+    uint8_t length;
+} TlNextionTxCommand;
+
+typedef struct {
+    uint8_t rx[TL_NEXTION_RX_CAPACITY];
+    volatile uint16_t rx_head;
+    volatile uint16_t rx_tail;
+    uint32_t rx_overflows;
+    uint8_t frame[TL_NEXTION_FRAME_CAPACITY];
+    uint8_t frame_length;
+    uint8_t ff_count;
+    TlNextionTxCommand tx[TL_NEXTION_TX_CAPACITY];
+    uint8_t tx_head;
+    uint8_t tx_tail;
+    uint8_t tx_count;
+    bool tx_waiting_ack;
+    uint32_t tx_dropped;
+    uint32_t protocol_errors;
+    TlNextionEventCallback callback;
+    void *context;
+} TlNextionProtocol;
+
+void tl_nextion_init(TlNextionProtocol *protocol, TlNextionEventCallback callback,
+                     void *context);
+/* ISR-safe single-byte producer. Parsing and callbacks run only from poll(). */
+void tl_nextion_rx_isr(TlNextionProtocol *protocol, uint8_t byte);
+void tl_nextion_poll(TlNextionProtocol *protocol);
+bool tl_nextion_queue_text(TlNextionProtocol *protocol, const char *text);
+const TlNextionTxCommand *tl_nextion_current_tx(const TlNextionProtocol *protocol);
+void tl_nextion_mark_tx_started(TlNextionProtocol *protocol);
+void tl_nextion_ack(TlNextionProtocol *protocol, bool accepted);
+void tl_nextion_drop_current_tx(TlNextionProtocol *protocol);
+void tl_nextion_cancel_tx(TlNextionProtocol *protocol);
+
+/* Builds a Nextion text-property assignment, including FF FF FF. */
+bool tl_nextion_format_text(uint8_t *out, size_t capacity, const char *component,
+                            const char *text, size_t *length);
+
+#endif

@@ -20,6 +20,10 @@
 /* Includes ------------------------------------------------------------------*/
 #include "usart.h"
 
+/* USER CODE BEGIN Includes */
+#include "nextion_stm32.h"
+/* USER CODE END Includes */
+
 /* USER CODE BEGIN 0 */
 
 /* USER CODE END 0 */
@@ -52,6 +56,8 @@ void MX_USART1_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART1_Init 2 */
+  HAL_NVIC_SetPriority(USART1_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(USART1_IRQn);
 
   /* USER CODE END USART1_Init 2 */
 
@@ -147,6 +153,8 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
   {
   /* USER CODE BEGIN USART1_MspDeInit 0 */
 
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+
   /* USER CODE END USART1_MspDeInit 0 */
     /* Peripheral clock disable */
     __HAL_RCC_USART1_CLK_DISABLE();
@@ -182,6 +190,27 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
 }
 
 /* USER CODE BEGIN 1 */
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1) {
+    tl_nextion_stm32_rx_complete();
+  }
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1) {
+    tl_nextion_stm32_tx_complete();
+  }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1) {
+    tl_nextion_stm32_uart_error();
+  }
+}
 
 /* USER CODE END 1 */
 
