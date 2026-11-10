@@ -13,6 +13,7 @@ static void put_device(TlDs18b20Service *service, uint8_t slot, uint8_t id,
     device->rom.bytes[1] = id;
     device->present = present;
     device->measurement_valid = valid;
+    device->has_valid_measurement = valid;
     device->temperature_x100 = temperature;
     device->measurement_timestamp_ms = stamp;
 }
@@ -45,6 +46,25 @@ static bool test_stale_and_wrap(void) {
     return true;
 }
 
+static bool test_previous_measurement_survives_rediscovery(void) {
+    TlDs18b20Service service = {0};
+    TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
+
+    put_device(&service, 0U, 1U, 2312, true, true, 1000U);
+    /* Matches tl_ds18b20_apply_discovery(): ROM is again present, but the
+       next Convert T has not completed and the previous sample is fresh. */
+    service.devices[0].measurement_valid = false;
+    service.devices[0].status = TL_DS18B20_STATUS_NONE;
+    tl_nextion_build_display_slots(&service, 2000U, slots);
+    CHECK(slots[0].state == TL_NEXTION_SLOT_OK && strcmp(slots[0].text, "23.1") == 0);
+    tl_nextion_build_display_slots(&service, 5001U, slots);
+    CHECK(slots[0].state == TL_NEXTION_SLOT_STALE && strcmp(slots[0].text, "STALE") == 0);
+    service.devices[0].has_valid_measurement = false;
+    tl_nextion_build_display_slots(&service, 2000U, slots);
+    CHECK(slots[0].state == TL_NEXTION_SLOT_ERROR && strcmp(slots[0].text, "ERR") == 0);
+    return true;
+}
+
 static bool test_ten_devices_in_rom_order(void) {
     TlDs18b20Service service = {0};
     TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
@@ -64,6 +84,7 @@ static bool test_ten_devices_in_rom_order(void) {
 
 int main(void) {
     if (!test_sorted_slots_and_states() || !test_stale_and_wrap() ||
+        !test_previous_measurement_survives_rediscovery() ||
         !test_ten_devices_in_rom_order()) return 1;
     puts("PASS nextion display");
     return 0;

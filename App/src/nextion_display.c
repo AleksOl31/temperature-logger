@@ -27,18 +27,24 @@ static void tl_nextion_build_slot(TlNextionDisplaySlot *slot,
     if (!device->present) {
         slot->state = TL_NEXTION_SLOT_ABSENT;
         (void)strcpy(slot->text, "ABSENT");
-    } else if (!device->measurement_valid) {
-        slot->state = TL_NEXTION_SLOT_ERROR;
-        (void)strcpy(slot->text, "ERR");
-    } else if (tl_nextion_is_stale(now_ms, device->measurement_timestamp_ms)) {
+    /* Discovery deliberately clears measurement_valid before the next Convert T.
+       Keep the last verified sample visible until it is stale; otherwise every
+       periodic Search ROM would turn all present sensors into a brief ERR. */
+    } else if (device->has_valid_measurement &&
+               !tl_nextion_is_stale(now_ms, device->measurement_timestamp_ms)) {
+        if (device->temperature_x100 < -5500 || device->temperature_x100 > 12500) {
+            slot->state = TL_NEXTION_SLOT_RANGE;
+            (void)strcpy(slot->text, "RANGE");
+        } else {
+            slot->state = TL_NEXTION_SLOT_OK;
+            tl_nextion_format_temperature(slot->text, device->temperature_x100);
+        }
+    } else if (device->has_valid_measurement) {
         slot->state = TL_NEXTION_SLOT_STALE;
         (void)strcpy(slot->text, "STALE");
-    } else if (device->temperature_x100 < -5500 || device->temperature_x100 > 12500) {
-        slot->state = TL_NEXTION_SLOT_RANGE;
-        (void)strcpy(slot->text, "RANGE");
     } else {
-        slot->state = TL_NEXTION_SLOT_OK;
-        tl_nextion_format_temperature(slot->text, device->temperature_x100);
+        slot->state = TL_NEXTION_SLOT_ERROR;
+        (void)strcpy(slot->text, "ERR");
     }
 }
 
