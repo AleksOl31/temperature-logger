@@ -211,6 +211,17 @@ bool tl_onewire_fake_add(const TlDs18b20Rom *rom, int16_t raw_temperature) {
     return true;
 }
 
+bool tl_onewire_fake_set_temperature(const TlDs18b20Rom *rom,
+                                     int16_t raw_temperature) {
+    for (uint8_t index = 0U; index < device_count; ++index) {
+        if (tl_fake_rom_equal(&devices[index].rom, rom)) {
+            devices[index].raw_temperature = raw_temperature;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool tl_onewire_fake_set_connected(const TlDs18b20Rom *rom, bool connected) {
     for (uint8_t index = 0U; index < device_count; ++index) {
         if (tl_fake_rom_equal(&devices[index].rom, rom)) {

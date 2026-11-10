@@ -57,6 +57,8 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define USER_LED_Pin GPIO_PIN_5
+#define USER_LED_GPIO_Port GPIOA
 #define RS485_DE_RE_Pin GPIO_PIN_4
 #define RS485_DE_RE_GPIO_Port GPIOB
 #define ONEWIRE_BUS_Pin GPIO_PIN_5

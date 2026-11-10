@@ -2,6 +2,25 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "Stage 2B (ST-LINK attach, no Flash)",
+      "type": "cortex-debug",
+      "request": "attach",
+      "servertype": "stlink",
+      "executable": "${workspaceFolder}/build/stage-2b-nucleo-make/temperature_logger.elf",
+      "device": "STM32F446RE",
+      "interface": "swd",
+      "gdbPath": "C:/ST/STM32CubeIDE_1.13.2/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.gnu-tools-for-stm32.12.3.rel1.win32_1.0.200.202406191623/tools/bin/arm-none-eabi-gdb.exe",
+      "stlinkPath": "C:/ST/STM32CubeIDE_1.13.2/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.stlink-gdb-server.win32_2.1.400.202404281720/tools/bin/ST-LINK_gdbserver.exe",
+      "stm32cubeprogrammer": "C:/ST/STM32CubeIDE_1.13.2/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.win32_2.1.400.202404281720/tools/bin",
+      "serverArgs": [
+        "--frequency",
+        "1000",
+        "-i",
+        "0672FF575251717867225719"
+      ],
+      "showDevDebugOutput": "raw"
+    },
+    {
       "name": "Nucleo-F446RE (ST-LINK)",
       "type": "cortex-debug",
       "request": "launch",

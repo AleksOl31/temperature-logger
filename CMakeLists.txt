@@ -7,12 +7,20 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TL_BUILD_FIRMWARE "Собрать прошивку STM32" OFF)
+option(TL_ENABLE_NUCLEO_LD2 "Включить индикацию циклов DS18B20 на PA5/LD2" ON)
+
+if(TL_ENABLE_NUCLEO_LD2)
+  set(TL_ENABLE_NUCLEO_LD2_VALUE 1)
+else()
+  set(TL_ENABLE_NUCLEO_LD2_VALUE 0)
+endif()
 
 add_library(tl_model STATIC
   App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
-  App/src/onewire_bus.c App/src/ds18b20.c)
+  App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_compile_definitions(tl_model PRIVATE TL_ENABLE_NUCLEO_LD2=${TL_ENABLE_NUCLEO_LD2_VALUE})
 
 if(NOT TL_BUILD_FIRMWARE)
   enable_testing()
@@ -24,6 +32,12 @@ if(NOT TL_BUILD_FIRMWARE)
   target_include_directories(ds18b20_test PRIVATE tests/host)
   target_compile_options(ds18b20_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME ds18b20 COMMAND ds18b20_test)
+  add_executable(poll_indicator_test
+    tests/host/poll_indicator_test.c tests/host/onewire_fake.c)
+  target_link_libraries(poll_indicator_test PRIVATE tl_model)
+  target_include_directories(poll_indicator_test PRIVATE tests/host)
+  target_compile_options(poll_indicator_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME poll_indicator COMMAND poll_indicator_test)
   return()
 endif()
 
@@ -62,7 +76,8 @@ target_compile_options(temperature_logger.elf PRIVATE
   -Wall -Wextra -Wpedantic)
 target_link_options(temperature_logger.elf PRIVATE
   -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
-  -T${CMAKE_SOURCE_DIR}/STM32F446RETX_FLASH.ld -Wl,--gc-sections -Wl,-Map=${CMAKE_BINARY_DIR}/temperature_logger.map
+  -T${CMAKE_SOURCE_DIR}/STM32F446RETX_FLASH.ld -Wl,--gc-sections
+  -Wl,-Map=${CMAKE_BINARY_DIR}/temperature_logger.map
   --specs=nano.specs --specs=nosys.specs)
 add_custom_command(TARGET temperature_logger.elf POST_BUILD
   COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:temperature_logger.elf> ${CMAKE_BINARY_DIR}/temperature_logger.hex

@@ -33,9 +33,18 @@ typedef enum {
 } TlDs18b20Status;
 
 typedef struct {
+    int16_t minimum_temperature_x100;
+    int16_t maximum_temperature_x100;
+    uint32_t minimum_timestamp_ms;
+    uint32_t maximum_timestamp_ms;
+    bool valid;
+} TlDs18b20TemperatureStatistics;
+
+typedef struct {
     TlDs18b20Rom rom;
     int16_t temperature_x100;
     uint32_t measurement_timestamp_ms;
+    TlDs18b20TemperatureStatistics temperature_statistics;
     bool registered;
     bool present;
     bool measurement_valid;
@@ -60,9 +69,19 @@ typedef struct {
     uint32_t out_of_range_errors;
     uint32_t conversion_timeouts;
     uint32_t overflow_events;
+    uint32_t measurement_cycles_started;
+    uint32_t measurement_cycles_completed;
+    uint32_t measurement_cycles_failed;
+    uint32_t missed_periods;
+    uint32_t last_cycle_duration_ms;
+    uint32_t minimum_cycle_duration_ms;
+    uint32_t maximum_cycle_duration_ms;
+    uint64_t total_cycle_duration_ms;
     bool discovery_in_progress;
     bool device_limit_exceeded;
 } TlDs18b20Diagnostics;
+
+typedef void (*TlDs18b20CycleStartedCallback)(void *context, uint32_t now_ms);
 
 typedef enum {
     TL_DS18B20_IDLE,
@@ -98,6 +117,10 @@ typedef struct {
     uint8_t read_slot;
     bool discovery_requested;
     bool discovered_overflow;
+    bool running;
+    bool cycle_had_error;
+    TlDs18b20CycleStartedCallback cycle_started;
+    void *cycle_started_context;
     TlDs18b20State state;
 } TlDs18b20Service;
 
@@ -111,6 +134,11 @@ bool tl_ds18b20_init(TlDs18b20Service *service, const TlOneWireBus *bus,
                      const TlDs18b20Config *config, uint32_t now_ms);
 void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms);
 void tl_ds18b20_request_discovery(TlDs18b20Service *service);
+void tl_ds18b20_reset_temperature_statistics(TlDs18b20Service *service);
+void tl_ds18b20_set_cycle_started_callback(
+    TlDs18b20Service *service, TlDs18b20CycleStartedCallback callback,
+    void *context);
+void tl_ds18b20_stop(TlDs18b20Service *service);
 uint8_t tl_ds18b20_present_count(const TlDs18b20Service *service);
 bool tl_ds18b20_get_device(const TlDs18b20Service *service, uint8_t slot,
                            TlDs18b20Device *device);

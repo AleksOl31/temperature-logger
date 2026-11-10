@@ -32,6 +32,28 @@ static int8_t tl_ds18b20_find_slot(const TlDs18b20Service *service,
     return -1;
 }
 
+static void tl_ds18b20_update_temperature_statistics(
+    TlDs18b20Device *device, int16_t temperature_x100, uint32_t now_ms) {
+    TlDs18b20TemperatureStatistics *statistics = &device->temperature_statistics;
+
+    if (!statistics->valid) {
+        statistics->minimum_temperature_x100 = temperature_x100;
+        statistics->maximum_temperature_x100 = temperature_x100;
+        statistics->minimum_timestamp_ms = now_ms;
+        statistics->maximum_timestamp_ms = now_ms;
+        statistics->valid = true;
+        return;
+    }
+    if (temperature_x100 < statistics->minimum_temperature_x100) {
+        statistics->minimum_temperature_x100 = temperature_x100;
+        statistics->minimum_timestamp_ms = now_ms;
+    }
+    if (temperature_x100 > statistics->maximum_temperature_x100) {
+        statistics->maximum_temperature_x100 = temperature_x100;
+        statistics->maximum_timestamp_ms = now_ms;
+    }
+}
+
 TlDs18b20Config tl_ds18b20_default_config(void) {
     TlDs18b20Config config = {
         .sample_period_ms = TL_DS18B20_DEFAULT_SAMPLE_PERIOD_MS,
@@ -308,6 +330,7 @@ static TlDs18b20Status tl_ds18b20_read_temperature(TlDs18b20Service *service,
     device->measurement_timestamp_ms = now_ms;
     device->measurement_valid = true;
     device->has_valid_measurement = true;
+    tl_ds18b20_update_temperature_statistics(device, temperature_x100, now_ms);
     return TL_DS18B20_STATUS_OK;
 }
 
@@ -336,10 +359,34 @@ static void tl_ds18b20_start_conversion(TlDs18b20Service *service,
     tl_onewire_write_byte(&service->bus, TL_DS18B20_CMD_CONVERT_T);
     service->conversion_started_ms = now_ms;
     service->conversion_ready_ms = now_ms + service->config.conversion_time_ms;
+    service->cycle_had_error = false;
+    ++service->diagnostics.measurement_cycles_started;
+    if (service->cycle_started != NULL) {
+        service->cycle_started(service->cycle_started_context, now_ms);
+    }
     service->state = TL_DS18B20_CONVERTING;
 }
 
-static void tl_ds18b20_finish_reading(TlDs18b20Service *service) {
+static void tl_ds18b20_finish_reading(TlDs18b20Service *service, uint32_t now_ms) {
+    uint32_t duration_ms = now_ms - service->conversion_started_ms;
+
+    ++service->diagnostics.measurement_cycles_completed;
+    service->diagnostics.last_cycle_duration_ms = duration_ms;
+    service->diagnostics.total_cycle_duration_ms += duration_ms;
+    if (service->diagnostics.minimum_cycle_duration_ms == 0U ||
+        duration_ms < service->diagnostics.minimum_cycle_duration_ms) {
+        service->diagnostics.minimum_cycle_duration_ms = duration_ms;
+    }
+    if (duration_ms > service->diagnostics.maximum_cycle_duration_ms) {
+        service->diagnostics.maximum_cycle_duration_ms = duration_ms;
+    }
+    if (duration_ms > service->config.sample_period_ms) {
+        service->diagnostics.missed_periods +=
+            (duration_ms - 1U) / service->config.sample_period_ms;
+    }
+    if (service->cycle_had_error) {
+        ++service->diagnostics.measurement_cycles_failed;
+    }
     service->state = TL_DS18B20_IDLE;
     service->next_sample_ms = service->conversion_started_ms + service->config.sample_period_ms;
 }
@@ -351,7 +398,7 @@ static void tl_ds18b20_process_reading(TlDs18b20Service *service,
 
     service->read_slot = tl_ds18b20_next_present_slot(service, service->read_slot);
     if (service->read_slot >= TL_DS18B20_MAX_DEVICES) {
-        tl_ds18b20_finish_reading(service);
+        tl_ds18b20_finish_reading(service, now_ms);
         return;
     }
     device = &service->devices[service->read_slot];
@@ -360,11 +407,15 @@ static void tl_ds18b20_process_reading(TlDs18b20Service *service,
         tl_ds18b20_invalidate_present(service, status);
         ++service->diagnostics.bus_errors;
         service->next_discovery_ms = now_ms;
-        tl_ds18b20_finish_reading(service);
+        service->cycle_had_error = true;
+        tl_ds18b20_finish_reading(service, now_ms);
         return;
     }
     device->measurement_valid = status == TL_DS18B20_STATUS_OK;
     device->status = status;
+    if (status != TL_DS18B20_STATUS_OK) {
+        service->cycle_had_error = true;
+    }
     ++service->read_slot;
 }
 
@@ -392,12 +443,13 @@ bool tl_ds18b20_init(TlDs18b20Service *service, const TlOneWireBus *bus,
     service->next_sample_ms = now_ms;
     service->next_discovery_ms = now_ms;
     service->discovery_requested = true;
+    service->running = true;
     service->state = TL_DS18B20_IDLE;
     return true;
 }
 
 void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms) {
-    if (service == NULL) {
+    if (service == NULL || !service->running) {
         return;
     }
     switch (service->state) {
@@ -412,7 +464,8 @@ void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms) {
             service->config.conversion_timeout_ms) {
             tl_ds18b20_invalidate_present(service, TL_DS18B20_STATUS_CONVERSION_TIMEOUT);
             ++service->diagnostics.conversion_timeouts;
-            tl_ds18b20_finish_reading(service);
+            service->cycle_had_error = true;
+            tl_ds18b20_finish_reading(service, now_ms);
         } else if (tl_ds18b20_time_reached(now_ms, service->conversion_ready_ms)) {
             service->read_slot = 0U;
             service->state = TL_DS18B20_READING;
@@ -436,6 +489,34 @@ void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms) {
 void tl_ds18b20_request_discovery(TlDs18b20Service *service) {
     if (service != NULL) {
         service->discovery_requested = true;
+    }
+}
+
+void tl_ds18b20_reset_temperature_statistics(TlDs18b20Service *service) {
+    if (service == NULL) {
+        return;
+    }
+    for (uint8_t slot = 0U; slot < TL_DS18B20_MAX_DEVICES; ++slot) {
+        if (service->devices[slot].registered) {
+            memset(&service->devices[slot].temperature_statistics, 0,
+                   sizeof(service->devices[slot].temperature_statistics));
+        }
+    }
+}
+
+void tl_ds18b20_set_cycle_started_callback(
+    TlDs18b20Service *service, TlDs18b20CycleStartedCallback callback,
+    void *context) {
+    if (service != NULL) {
+        service->cycle_started = callback;
+        service->cycle_started_context = context;
+    }
+}
+
+void tl_ds18b20_stop(TlDs18b20Service *service) {
+    if (service != NULL) {
+        service->running = false;
+        service->state = TL_DS18B20_IDLE;
     }
 }
 
