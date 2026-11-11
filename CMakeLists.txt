@@ -18,7 +18,8 @@ endif()
 add_library(tl_model STATIC
   App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
   App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c
-  App/src/nextion_protocol.c App/src/nextion_display.c)
+  App/src/nextion_protocol.c App/src/nextion_display.c App/src/channel_service.c
+  App/src/channel_snapshot.c App/src/nextion_snapshot_transfer.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(tl_model PRIVATE TL_ENABLE_NUCLEO_LD2=${TL_ENABLE_NUCLEO_LD2_VALUE})
@@ -47,6 +48,10 @@ if(NOT TL_BUILD_FIRMWARE)
   target_link_libraries(nextion_display_test PRIVATE tl_model)
   target_compile_options(nextion_display_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME nextion_display COMMAND nextion_display_test)
+  add_executable(nextion_snapshot_transfer_test tests/host/nextion_snapshot_transfer_test.c)
+  target_link_libraries(nextion_snapshot_transfer_test PRIVATE tl_model)
+  target_compile_options(nextion_snapshot_transfer_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME nextion_snapshot_transfer COMMAND nextion_snapshot_transfer_test)
   return()
 endif()
 

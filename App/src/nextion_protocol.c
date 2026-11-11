@@ -25,6 +25,38 @@ static bool tl_nextion_number(const uint8_t **text, uint16_t *value) {
     return true;
 }
 
+static int tl_nextion_hex(uint8_t value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+static bool tl_nextion_binding(const uint8_t *text, TlNextionEvent *event) {
+    /* B,<verb>,request[,channel[,argument]].  GETCFG and GETSENSORS are
+       intentionally read-only and return the same frozen complete snapshot. */
+    static const char *const verbs[] = {"BEGIN", "COMMIT", "CANCEL", "ASSIGN", "REPLACE", "REMOVE", "ENABLE", "NAME", "GETCFG", "GETSENSORS"};
+    uint16_t value;
+    uint8_t verb = 0U;
+    text += 2U;
+    while (verb < (uint8_t)(sizeof(verbs) / sizeof(verbs[0])) &&
+           strncmp((const char *)text, verbs[verb], strlen(verbs[verb])) != 0) ++verb;
+    if (verb == (uint8_t)(sizeof(verbs) / sizeof(verbs[0]))) return false;
+    text += strlen(verbs[verb]);
+    if (*text++ != ',' || !tl_nextion_number(&text, &event->request_id)) return false;
+    event->binding_action = verb;
+    if (verb <= TL_NEXTION_BIND_CANCEL || verb == TL_NEXTION_BIND_GET_CONFIG ||
+        verb == TL_NEXTION_BIND_GET_SENSORS) return *text == '\0';
+    if (*text++ != ',' || !tl_nextion_number(&text, &value) || value < 1U || value > 10U) return false;
+    event->channel = (uint8_t)value;
+    if (verb == 5U) return *text == '\0';
+    if (*text++ != ',') return false;
+    if (verb == 6U) return tl_nextion_number(&text, &value) && value <= 1U && *text == '\0' && ((event->value = (uint8_t)value), true);
+    if (verb == 7U) { size_t length = strlen((const char *)text); if (length == 0U || length > 14U) return false; memcpy(event->name, text, length); return true; }
+    if (strlen((const char *)text) != 16U) return false;
+    for (uint8_t i = 0U; i < TL_DS18B20_ROM_SIZE; ++i) { int hi = tl_nextion_hex(text[2U*i]), lo = tl_nextion_hex(text[2U*i+1U]); if (hi < 0 || lo < 0) return false; event->rom.bytes[i] = (uint8_t)((hi << 4U) | lo); }
+    return true;
+}
+
 static void tl_nextion_parse_text(TlNextionProtocol *protocol) {
     TlNextionEvent event = {0};
     const uint8_t *text = protocol->frame;
@@ -36,6 +68,9 @@ static void tl_nextion_parse_text(TlNextionProtocol *protocol) {
     text += 3U;
     if (strcmp((const char *)protocol->frame, "TR,Q") == 0) {
         event.kind = TL_NEXTION_EVENT_QUERY;
+    } else if (text[0] == 'B' && text[1] == ',') {
+        if (!tl_nextion_binding(text, &event)) { ++protocol->protocol_errors; return; }
+        event.kind = TL_NEXTION_EVENT_BINDING;
     } else if ((text[0] == 'C' || text[0] == 'O') && text[1] == ',') {
         uint8_t command = text[0];
         text += 2U;

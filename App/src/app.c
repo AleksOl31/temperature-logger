@@ -3,6 +3,8 @@
 #include "ds18b20.h"
 #include "poll_indicator.h"
 #include "nextion_stm32.h"
+#include "channel_model.h"
+#include "channel_service.h"
 
 #include <stddef.h>
 
@@ -22,6 +24,8 @@ void tl_app_process_diagnostic_requests(TlDs18b20Service *service) {
 #include "onewire_stm32.h"
 
 static TlDs18b20Service ds18b20_service;
+static TlChannelModel channel_model;
+static TlChannelService channel_service;
 static TlPollIndicator poll_indicator;
 
 static void tl_app_set_poll_led(void *context, bool on) {
@@ -41,16 +45,19 @@ void tl_app_init(void) {
     tl_poll_indicator_init(&poll_indicator, TL_ENABLE_NUCLEO_LD2 != 0,
                            tl_app_set_poll_led, NULL);
     (void)tl_ds18b20_init(&ds18b20_service, &bus, NULL, HAL_GetTick());
+    tl_channel_model_init(&channel_model);
+    tl_channel_service_init(&channel_service, &channel_model);
     tl_ds18b20_set_cycle_started_callback(&ds18b20_service,
                                           tl_poll_indicator_cycle_started,
                                           &poll_indicator);
-    tl_nextion_stm32_init(&ds18b20_service, HAL_GetTick());
+    tl_nextion_stm32_init(&ds18b20_service, &channel_service, &channel_model, HAL_GetTick());
 #endif
 }
 
 void tl_app_poll(void) {
 #ifdef TL_TARGET_STM32
     tl_ds18b20_poll(&ds18b20_service, HAL_GetTick());
+    tl_channel_refresh_measurements(&channel_model, &ds18b20_service, HAL_GetTick());
     tl_app_process_diagnostic_requests(&ds18b20_service);
     tl_poll_indicator_poll(&poll_indicator, HAL_GetTick());
     tl_nextion_stm32_poll(&ds18b20_service, HAL_GetTick());

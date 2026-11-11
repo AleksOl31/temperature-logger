@@ -72,9 +72,35 @@ static bool test_page_errors_and_bounded_queue(void) {
     return true;
 }
 
+static bool test_binding_commands(void) {
+    TlNextionProtocol protocol;
+    static const uint8_t assign[] = "TR,B,ASSIGN,7,10,280102030405069E\r\n";
+    static const uint8_t remove[] = "TR,B,REMOVE,8,10\r\n";
+    static const uint8_t invalid[] = "TR,B,ASSIGN,1,11,280102030405069E\r\n";
+    static const uint8_t config[] = "TR,B,GETCFG,42\r\n";
+    static const uint8_t sensors[] = "TR,B,GETSENSORS,43\r\n";
+    event_count = 0U;
+    tl_nextion_init(&protocol, on_event, NULL);
+    feed(&protocol, assign, sizeof(assign) - 1U);
+    CHECK(event_count == 1U && events[0].kind == TL_NEXTION_EVENT_BINDING &&
+          events[0].binding_action == 3U && events[0].request_id == 7U &&
+          events[0].channel == 10U && events[0].rom.bytes[0] == 0x28U);
+    feed(&protocol, remove, sizeof(remove) - 1U);
+    CHECK(event_count == 2U && events[1].binding_action == 5U);
+    feed(&protocol, config, sizeof(config) - 1U);
+    CHECK(event_count == 3U && events[2].binding_action == TL_NEXTION_BIND_GET_CONFIG &&
+          events[2].request_id == 42U);
+    feed(&protocol, sensors, sizeof(sensors) - 1U);
+    CHECK(event_count == 4U && events[3].binding_action == TL_NEXTION_BIND_GET_SENSORS &&
+          events[3].request_id == 43U);
+    feed(&protocol, invalid, sizeof(invalid) - 1U);
+    CHECK(protocol.protocol_errors > 0U);
+    return true;
+}
+
 int main(void) {
     if (!test_commands_and_fragments() || !test_binary_queue_and_overflow() ||
-        !test_page_errors_and_bounded_queue()) return 1;
+        !test_page_errors_and_bounded_queue() || !test_binding_commands()) return 1;
     puts("PASS nextion protocol");
     return 0;
 }

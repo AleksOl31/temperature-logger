@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ds18b20.h"
+
 enum {
     TL_NEXTION_MAX_CHANNELS = 10U,
     TL_NEXTION_RX_CAPACITY = 192U,
@@ -14,11 +16,27 @@ enum {
 };
 
 typedef enum {
+    TL_NEXTION_BIND_BEGIN = 0U,
+    TL_NEXTION_BIND_COMMIT,
+    TL_NEXTION_BIND_CANCEL,
+    TL_NEXTION_BIND_ASSIGN,
+    TL_NEXTION_BIND_REPLACE,
+    TL_NEXTION_BIND_REMOVE,
+    TL_NEXTION_BIND_ENABLE,
+    TL_NEXTION_BIND_NAME,
+    /* Read-only requests.  Both return one coherent configuration+registry
+       snapshot; the separate verbs make the HMI intent explicit. */
+    TL_NEXTION_BIND_GET_CONFIG,
+    TL_NEXTION_BIND_GET_SENSORS
+} TlNextionBindingAction;
+
+typedef enum {
     TL_NEXTION_EVENT_QUERY,
     TL_NEXTION_EVENT_COUNT,
     TL_NEXTION_EVENT_NAME,
     TL_NEXTION_EVENT_TIME,
     TL_NEXTION_EVENT_OUTPUT,
+    TL_NEXTION_EVENT_BINDING,
     TL_NEXTION_EVENT_READY,
     TL_NEXTION_EVENT_PAGE,
     TL_NEXTION_EVENT_ACK,
@@ -31,6 +49,9 @@ typedef struct {
     uint8_t value;
     uint16_t time[6];
     uint8_t name[15];
+    uint16_t request_id;
+    uint8_t binding_action;
+    TlDs18b20Rom rom;
 } TlNextionEvent;
 
 typedef void (*TlNextionEventCallback)(const TlNextionEvent *event, void *context);

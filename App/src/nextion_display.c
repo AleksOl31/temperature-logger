@@ -80,3 +80,50 @@ void tl_nextion_build_display_slots(const TlDs18b20Service *service, uint32_t no
         tl_nextion_build_slot(&slots[index], &devices[index], now_ms);
     }
 }
+
+void tl_nextion_build_channel_slots(const TlChannelModel *model,
+                                    TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS]) {
+    for (uint8_t index = 0U; index < TL_NEXTION_DISPLAY_SLOTS; ++index) {
+        const TlChannelConfiguration *configuration = tl_channel_committed(model, index);
+        const TlChannelMeasurement *measurement = tl_channel_measurement(model, index);
+
+        memset(&slots[index].rom, 0, sizeof(slots[index].rom));
+        slots[index].state = TL_NEXTION_SLOT_EMPTY;
+        (void)strcpy(slots[index].text, "--.-");
+        if (configuration == NULL || measurement == NULL) continue;
+        if (configuration->assigned) slots[index].rom = configuration->rom;
+
+        switch (measurement->status) {
+        case TL_CHANNEL_DISABLED:
+            (void)strcpy(slots[index].text, "OFF");
+            break;
+        case TL_CHANNEL_UNASSIGNED:
+            break;
+        case TL_CHANNEL_ABSENT:
+            slots[index].state = TL_NEXTION_SLOT_ABSENT;
+            (void)strcpy(slots[index].text, "ABSENT");
+            break;
+        case TL_CHANNEL_INVALID:
+            slots[index].state = TL_NEXTION_SLOT_ERROR;
+            (void)strcpy(slots[index].text, "ERR");
+            break;
+        case TL_CHANNEL_STALE:
+            slots[index].state = TL_NEXTION_SLOT_STALE;
+            (void)strcpy(slots[index].text, "STALE");
+            break;
+        case TL_CHANNEL_OK:
+            if (measurement->temperature_x100 < -5500 || measurement->temperature_x100 > 12500) {
+                slots[index].state = TL_NEXTION_SLOT_RANGE;
+                (void)strcpy(slots[index].text, "RANGE");
+            } else {
+                slots[index].state = TL_NEXTION_SLOT_OK;
+                tl_nextion_format_temperature(slots[index].text, measurement->temperature_x100);
+            }
+            break;
+        default:
+            slots[index].state = TL_NEXTION_SLOT_ERROR;
+            (void)strcpy(slots[index].text, "ERR");
+            break;
+        }
+    }
+}

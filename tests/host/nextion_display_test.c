@@ -11,6 +11,7 @@ static void put_device(TlDs18b20Service *service, uint8_t slot, uint8_t id,
     device->registered = true;
     device->rom.bytes[0] = 0x28U;
     device->rom.bytes[1] = id;
+    device->rom.bytes[7] = tl_ds18b20_crc8(device->rom.bytes, 7U);
     device->present = present;
     device->measurement_valid = valid;
     device->has_valid_measurement = valid;
@@ -82,10 +83,42 @@ static bool test_ten_devices_in_rom_order(void) {
     return true;
 }
 
+static bool test_logical_channels_follow_rom_not_discovery_order(void) {
+    TlDs18b20Service service = {0};
+    TlChannelModel model;
+    TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
+
+    /* Discovery deliberately lists ROM 8 before ROM 2. */
+    put_device(&service, 0U, 8U, 2812, true, true, 1000U);
+    put_device(&service, 1U, 2U, 1734, true, true, 1000U);
+    tl_channel_model_init(&model);
+    tl_channel_begin_draft(&model);
+    CHECK(tl_channel_draft_assign(&model, 0U, &service.devices[1].rom, false) == TL_CHANNEL_RESULT_OK);
+    CHECK(tl_channel_draft_assign(&model, 1U, &service.devices[0].rom, false) == TL_CHANNEL_RESULT_OK);
+    CHECK(tl_channel_apply_draft(&model) == TL_CHANNEL_RESULT_OK);
+    tl_channel_refresh_measurements(&model, &service, 1500U);
+    tl_nextion_build_channel_slots(&model, slots);
+    CHECK(slots[0].rom.bytes[1] == 2U && strcmp(slots[0].text, "17.3") == 0);
+    CHECK(slots[1].rom.bytes[1] == 8U && strcmp(slots[1].text, "28.1") == 0);
+
+    /* Reversing physical slots cannot exchange logical values. */
+    {
+        TlDs18b20Device swapped = service.devices[0];
+        service.devices[0] = service.devices[1];
+        service.devices[1] = swapped;
+    }
+    tl_channel_refresh_measurements(&model, &service, 1600U);
+    tl_nextion_build_channel_slots(&model, slots);
+    CHECK(strcmp(slots[0].text, "17.3") == 0);
+    CHECK(strcmp(slots[1].text, "28.1") == 0);
+    return true;
+}
+
 int main(void) {
     if (!test_sorted_slots_and_states() || !test_stale_and_wrap() ||
         !test_previous_measurement_survives_rediscovery() ||
-        !test_ten_devices_in_rom_order()) return 1;
+        !test_ten_devices_in_rom_order() ||
+        !test_logical_channels_follow_rom_not_discovery_order()) return 1;
     puts("PASS nextion display");
     return 0;
 }

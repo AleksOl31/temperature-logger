@@ -2,6 +2,7 @@
 
 #include "nextion_display.h"
 #include "nextion_protocol.h"
+#include "nextion_snapshot_transfer.h"
 #include "usart.h"
 
 #include <stdio.h>
@@ -22,6 +23,16 @@ static uint8_t accepted_count = 10U;
 static uint8_t current_page;
 static uint32_t next_update_ms;
 static uint32_t tx_ack_deadline_ms;
+static TlChannelService *binding_service;
+static TlChannelModel *channel_model;
+static TlBindingReply binding_reply;
+static uint8_t binding_reply_step;
+static bool binding_reply_pending;
+static bool binding_reply_waiting_ack;
+static TlNextionSnapshotTransfer snapshot_transfer;
+static bool snapshot_start_pending;
+static uint16_t snapshot_request_id;
+static uint32_t snapshot_generation;
 
 static bool tl_nextion_time_reached(uint32_t now_ms, uint32_t deadline_ms) {
     return (int32_t)(now_ms - deadline_ms) >= 0;
@@ -40,14 +51,54 @@ static void tl_nextion_arm_rx(void) {
     }
 }
 
+static bool tl_nextion_is_snapshot_request(const TlNextionEvent *event) {
+    return event->kind == TL_NEXTION_EVENT_BINDING &&
+           (event->binding_action == TL_NEXTION_BIND_GET_CONFIG ||
+            event->binding_action == TL_NEXTION_BIND_GET_SENSORS) &&
+           event->request_id != 0U;
+}
+
+static void tl_nextion_request_snapshot(uint16_t request_id) {
+    if (tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
+        /* A newly requested generation wins.  The current instruction is
+           allowed to finish, but its completion marker is never emitted. */
+        tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
+        ++tl_nextion_diagnostics.snapshot_aborted;
+    }
+    snapshot_request_id = request_id;
+    snapshot_start_pending = true;
+    ++tl_nextion_diagnostics.snapshot_requests;
+}
+
 static void tl_nextion_event(const TlNextionEvent *event, void *context) {
     (void)context;
     if (event->kind == TL_NEXTION_EVENT_ACK) {
+        if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) &&
+            snapshot_transfer.waiting_ack) {
+            tl_nextion_snapshot_transfer_ack(&snapshot_transfer);
+            if (snapshot_transfer.state == TL_NEXTION_SNAPSHOT_COMPLETE) {
+                ++tl_nextion_diagnostics.snapshot_completed;
+            }
+        } else if (binding_reply_pending && binding_reply_waiting_ack) {
+            binding_reply_waiting_ack = false;
+            ++binding_reply_step;
+            if (binding_reply_step == 4U) binding_reply_pending = false;
+        }
         ++tl_nextion_diagnostics.link_recoveries;
         return;
     }
     if (event->kind == TL_NEXTION_EVENT_ERROR) {
         ++tl_nextion_diagnostics.invalid_frames;
+        return;
+    }
+    if (tl_nextion_is_snapshot_request(event)) {
+        tl_nextion_request_snapshot(event->request_id);
+        return;
+    }
+    if (event->kind == TL_NEXTION_EVENT_BINDING && binding_service != NULL) {
+        binding_reply = tl_channel_service_handle(binding_service, event);
+        binding_reply_step = 0U;
+        binding_reply_pending = true;
         return;
     }
     if (event->kind == TL_NEXTION_EVENT_QUERY || event->kind == TL_NEXTION_EVENT_READY ||
@@ -56,6 +107,11 @@ static void tl_nextion_event(const TlNextionEvent *event, void *context) {
             ++tl_nextion_diagnostics.link_resets;
             tl_nextion_cancel_tx(&protocol);
             tx_busy = false;
+            if (tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
+                tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
+                ++tl_nextion_diagnostics.snapshot_aborted;
+            }
+            snapshot_start_pending = false;
         }
         if (event->kind == TL_NEXTION_EVENT_PAGE) {
             current_page = event->value;
@@ -86,6 +142,44 @@ static bool tl_nextion_queue_number(const char *component, uint32_t value) {
            tl_nextion_queue_text(&protocol, command);
 }
 
+static void tl_nextion_pump_binding_reply(void) {
+    static const char *const fields[] = {"cfg.bind_id", "cfg.bind_result", "cfg.bind_error", "cfg.bind_ready"};
+    uint32_t value;
+    if (!binding_reply_pending || binding_reply_waiting_ack || protocol.tx_count != 0U || tx_busy) return;
+    value = binding_reply_step == 0U ? binding_reply.request_id :
+            binding_reply_step == 1U ?
+                (binding_reply.code == TL_BIND_REPLY_DRAFT ? 1U :
+                 binding_reply.code == TL_BIND_REPLY_COMMITTED ? 2U : 0U) :
+            binding_reply_step == 2U ?
+                (binding_reply.code == TL_BIND_REPLY_DRAFT ||
+                 binding_reply.code == TL_BIND_REPLY_COMMITTED ||
+                 binding_reply.code == TL_BIND_REPLY_OK ? 0U : binding_reply.code) :
+            binding_reply.request_id;
+    if (tl_nextion_queue_number(fields[binding_reply_step], value)) binding_reply_waiting_ack = true;
+}
+
+static void tl_nextion_pump_channel_snapshot(TlDs18b20Service *service, uint32_t now_ms) {
+    char command[TL_NEXTION_SNAPSHOT_COMMAND_CAPACITY];
+    if (snapshot_start_pending && protocol.tx_count == 0U && !tx_busy &&
+        !protocol.tx_waiting_ack && !binding_reply_pending && channel_model != NULL) {
+        ++snapshot_generation;
+        if (snapshot_generation == 0U) ++snapshot_generation;
+        {
+            TlChannelSnapshot snapshot;
+            tl_channel_snapshot_capture(&snapshot, channel_model, service, snapshot_generation, now_ms);
+            tl_nextion_snapshot_transfer_start(&snapshot_transfer, &snapshot, snapshot_request_id);
+        }
+        snapshot_start_pending = false;
+    }
+    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer) ||
+        snapshot_transfer.waiting_ack || protocol.tx_count != 0U || tx_busy) return;
+    if (!tl_nextion_snapshot_transfer_next(&snapshot_transfer, command) ||
+        !tl_nextion_queue_text(&protocol, command)) {
+        tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
+        ++tl_nextion_diagnostics.snapshot_aborted;
+    }
+}
+
 static void tl_nextion_pump_snapshot(TlDs18b20Service *service, uint32_t now_ms) {
     TlNextionDisplaySlot slots[TL_NEXTION_DISPLAY_SLOTS];
     char component[10];
@@ -94,7 +188,9 @@ static void tl_nextion_pump_snapshot(TlDs18b20Service *service, uint32_t now_ms)
     if (!refresh_active) {
         return;
     }
-    tl_nextion_build_display_slots(service, now_ms, slots);
+    (void)service;
+    (void)now_ms;
+    tl_nextion_build_channel_slots(channel_model, slots);
     while (protocol.tx_count < TL_NEXTION_TX_CAPACITY && refresh_index < 13U) {
         if (refresh_index < TL_NEXTION_DISPLAY_SLOTS) {
             (void)snprintf(component, sizeof(component), "mon.v%u", (unsigned)(refresh_index + 1U));
@@ -134,10 +230,20 @@ static void tl_nextion_start_tx(uint32_t now_ms) {
     } else {
         ++tl_nextion_diagnostics.tx_errors;
         tl_nextion_drop_current_tx(&protocol);
+        if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) &&
+            snapshot_transfer.waiting_ack) {
+            tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
+            ++tl_nextion_diagnostics.snapshot_aborted;
+        } else if (binding_reply_pending && binding_reply_waiting_ack) {
+            binding_reply_pending = false;
+            binding_reply_waiting_ack = false;
+        }
     }
 }
 
-void tl_nextion_stm32_init(TlDs18b20Service *service, uint32_t now_ms) {
+void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
+                           TlChannelModel *channels,
+                           uint32_t now_ms) {
     (void)service;
     memset((void *)&tl_nextion_diagnostics, 0, sizeof(tl_nextion_diagnostics));
     tl_nextion_init(&protocol, tl_nextion_event, NULL);
@@ -149,6 +255,13 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, uint32_t now_ms) {
     accepted_count = 10U;
     current_page = 0U;
     next_update_ms = now_ms;
+    binding_service = binding;
+    channel_model = channels;
+    binding_reply_pending = false;
+    binding_reply_waiting_ack = false;
+    memset(&snapshot_transfer, 0, sizeof(snapshot_transfer));
+    snapshot_start_pending = false;
+    snapshot_generation = 0U;
     tl_nextion_arm_rx();
 }
 
@@ -160,8 +273,16 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
     if (protocol.tx_waiting_ack && !tx_busy && tl_nextion_time_reached(now_ms, tx_ack_deadline_ms)) {
         tl_nextion_drop_current_tx(&protocol);
         ++tl_nextion_diagnostics.tx_errors;
+        if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) && snapshot_transfer.waiting_ack) {
+            tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
+            ++tl_nextion_diagnostics.snapshot_aborted;
+        } else if (binding_reply_pending && binding_reply_waiting_ack) {
+            binding_reply_pending = false;
+            binding_reply_waiting_ack = false;
+        }
     }
-    if (refresh_requested || tl_nextion_time_reached(now_ms, next_update_ms)) {
+    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer) && !snapshot_start_pending &&
+        (refresh_requested || tl_nextion_time_reached(now_ms, next_update_ms))) {
         if (!refresh_active) {
             refresh_active = true;
             refresh_requested = false;
@@ -170,7 +291,15 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
         }
     }
     (void)current_page; /* mon.v* are global components, safe across page changes. */
-    tl_nextion_pump_snapshot(service, now_ms);
+    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer) && !snapshot_start_pending) {
+        tl_nextion_pump_snapshot(service, now_ms);
+    }
+    /* A reply already accepted before a read request has priority; otherwise
+       snapshot_start_pending could wait forever for it to drain. */
+    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
+        tl_nextion_pump_binding_reply();
+    }
+    tl_nextion_pump_channel_snapshot(service, now_ms);
     tl_nextion_start_tx(now_ms);
 }
 
