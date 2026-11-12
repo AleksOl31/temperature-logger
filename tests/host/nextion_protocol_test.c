@@ -72,6 +72,47 @@ static bool test_page_errors_and_bounded_queue(void) {
     return true;
 }
 
+static bool test_persistence_discards_only_disposable_traffic(void) {
+    TlNextionProtocol protocol;
+    const TlNextionTxCommand *command;
+    uint8_t ack[] = {0x01U, 0xFFU, 0xFFU, 0xFFU};
+    tl_nextion_init(&protocol, on_event, NULL);
+    /* The first periodic command models a command whose bytes have already
+       started.  It cannot be removed until the UART TC callback. */
+    CHECK(tl_nextion_queue_text_class(&protocol, "mon.v1.txt=\"20.0\"",
+                                      TL_NEXTION_TX_CLASS_PERIODIC));
+    CHECK(tl_nextion_queue_text_class(&protocol, "mon.v2.txt=\"20.1\"",
+                                      TL_NEXTION_TX_CLASS_PERIODIC));
+    CHECK(tl_nextion_queue_text_class(&protocol, "cfg.sync_id.val=1",
+                                      TL_NEXTION_TX_CLASS_SNAPSHOT));
+    CHECK(tl_nextion_queue_text_class(&protocol, "cfg.bind_id.val=7",
+                                      TL_NEXTION_TX_CLASS_BINDING));
+    command = tl_nextion_current_tx(&protocol);
+    CHECK(command != NULL && command->kind == TL_NEXTION_TX_CLASS_PERIODIC);
+    tl_nextion_mark_tx_started(&protocol);
+    CHECK(tl_nextion_discard_queued_tx(&protocol,
+          TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_PERIODIC) |
+          TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_SNAPSHOT)) == 2U);
+    CHECK(protocol.tx_count == 2U && protocol.tx_waiting_ack);
+    CHECK(!tl_nextion_cancel_waiting_tx(&protocol,
+          TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_BINDING)));
+    /* After TC, the old periodic ACK is explicitly cancelled and quarantined.
+       A late ACK must not consume the retained binding response. */
+    CHECK(tl_nextion_cancel_waiting_tx(&protocol,
+          TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_PERIODIC)));
+    CHECK(protocol.tx_count == 1U && !protocol.tx_waiting_ack);
+    tl_nextion_set_ack_quarantine(&protocol, true);
+    feed(&protocol, ack, sizeof(ack));
+    CHECK(protocol.tx_count == 1U && !protocol.tx_waiting_ack);
+    tl_nextion_set_ack_quarantine(&protocol, false);
+    command = tl_nextion_current_tx(&protocol);
+    CHECK(command != NULL && command->kind == TL_NEXTION_TX_CLASS_BINDING);
+    tl_nextion_mark_tx_started(&protocol);
+    feed(&protocol, ack, sizeof(ack));
+    CHECK(protocol.tx_count == 0U && !protocol.tx_waiting_ack);
+    return true;
+}
+
 static bool test_binding_commands(void) {
     TlNextionProtocol protocol;
     static const uint8_t assign[] = "TR,B,ASSIGN,7,10,280102030405069E\r\n";
@@ -100,7 +141,9 @@ static bool test_binding_commands(void) {
 
 int main(void) {
     if (!test_commands_and_fragments() || !test_binary_queue_and_overflow() ||
-        !test_page_errors_and_bounded_queue() || !test_binding_commands()) return 1;
+        !test_page_errors_and_bounded_queue() ||
+        !test_persistence_discards_only_disposable_traffic() ||
+        !test_binding_commands()) return 1;
     puts("PASS nextion protocol");
     return 0;
 }

@@ -45,8 +45,16 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 128K
-  ROM    (rx)    : ORIGIN = 0x08000000,   LENGTH = 512K
+  /* Sectors 6 and 7 are reserved for the two-sector configuration journal. */
+  ROM    (rx)    : ORIGIN = 0x08000000,   LENGTH = 256K
 }
+
+__config_journal_sector6_start__ = 0x08040000;
+__config_journal_sector6_end__   = 0x08060000;
+__config_journal_sector7_start__ = 0x08060000;
+__config_journal_sector7_end__   = 0x08080000;
+ASSERT(ORIGIN(ROM) + LENGTH(ROM) == __config_journal_sector6_start__,
+       "application must not overlap configuration journal")
 
 /* Sections */
 SECTIONS

@@ -77,6 +77,7 @@ typedef struct {
     uint32_t minimum_cycle_duration_ms;
     uint32_t maximum_cycle_duration_ms;
     uint64_t total_cycle_duration_ms;
+    uint32_t controlled_pause_count;
     bool discovery_in_progress;
     bool device_limit_exceeded;
 } TlDs18b20Diagnostics;
@@ -119,6 +120,8 @@ typedef struct {
     bool discovered_overflow;
     bool running;
     bool cycle_had_error;
+    bool persistence_paused;
+    bool persistence_pause_requested;
     TlDs18b20CycleStartedCallback cycle_started;
     void *cycle_started_context;
     TlDs18b20State state;
@@ -133,6 +136,12 @@ bool tl_ds18b20_decode_temperature(const uint8_t scratchpad[TL_DS18B20_SCRATCHPA
 bool tl_ds18b20_init(TlDs18b20Service *service, const TlOneWireBus *bus,
                      const TlDs18b20Config *config, uint32_t now_ms);
 void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms);
+bool tl_ds18b20_pause_for_persistence(TlDs18b20Service *service);
+void tl_ds18b20_request_persistence_pause(TlDs18b20Service *service);
+bool tl_ds18b20_is_persistence_paused(const TlDs18b20Service *service);
+void tl_ds18b20_resume_after_persistence(TlDs18b20Service *service,
+                                         uint32_t now_ms);
+bool tl_ds18b20_is_idle(const TlDs18b20Service *service);
 void tl_ds18b20_request_discovery(TlDs18b20Service *service);
 void tl_ds18b20_reset_temperature_statistics(TlDs18b20Service *service);
 void tl_ds18b20_set_cycle_started_callback(

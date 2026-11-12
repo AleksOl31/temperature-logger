@@ -33,9 +33,83 @@ static TlNextionSnapshotTransfer snapshot_transfer;
 static bool snapshot_start_pending;
 static uint16_t snapshot_request_id;
 static uint32_t snapshot_generation;
+static bool persistence_prepare;
+static uint32_t persistence_tx_baseline;
+static TlNextionPersistenceState persistence_state;
+static uint32_t persistence_ack_quarantine_until_ms;
+static uint32_t persistence_tx_last_complete_ms;
+static uint32_t persistence_quiescent_ms;
+static bool persistence_mandatory_reported;
+static uint32_t persistence_periodic_dropped_baseline;
+static uint32_t persistence_snapshot_dropped_baseline;
+static uint32_t persistence_ack_cancelled_baseline;
+static uint32_t persistence_mandatory_blocked_baseline;
 
 static bool tl_nextion_time_reached(uint32_t now_ms, uint32_t deadline_ms) {
     return (int32_t)(now_ms - deadline_ms) >= 0;
+}
+
+static bool tl_nextion_transport_paused(void) {
+    return persistence_state != TL_NEXTION_PERSISTENCE_NORMAL;
+}
+
+static void tl_nextion_abort_snapshot(void) {
+    if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) || snapshot_start_pending) {
+        tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
+        snapshot_start_pending = false;
+        ++tl_nextion_diagnostics.snapshot_aborted;
+    }
+}
+
+static void tl_nextion_service_persistence(uint32_t now_ms) {
+    uint8_t periodic_discarded;
+    uint8_t snapshot_discarded;
+    if (persistence_state != TL_NEXTION_PERSISTENCE_QUIESCING &&
+        persistence_state != TL_NEXTION_PERSISTENCE_RESUMING) return;
+    if (persistence_state == TL_NEXTION_PERSISTENCE_RESUMING) {
+        if (tl_nextion_ack_quarantined(&protocol) &&
+            !tl_nextion_time_reached(now_ms, persistence_ack_quarantine_until_ms)) return;
+        tl_nextion_set_ack_quarantine(&protocol, false);
+        persistence_state = TL_NEXTION_PERSISTENCE_NORMAL;
+        refresh_requested = true;
+        next_update_ms = now_ms;
+        return;
+    }
+    if (tl_nextion_ack_quarantined(&protocol) &&
+        tl_nextion_time_reached(now_ms, persistence_ack_quarantine_until_ms)) {
+        tl_nextion_set_ack_quarantine(&protocol, false);
+    }
+    /* A configuration snapshot is disposable as a whole: without its final
+       marker the HMI rejects it and retries. */
+    tl_nextion_abort_snapshot();
+    periodic_discarded = tl_nextion_discard_queued_tx(
+        &protocol, TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_PERIODIC));
+    snapshot_discarded = tl_nextion_discard_queued_tx(
+        &protocol, TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_SNAPSHOT));
+    tl_nextion_diagnostics.persistence_periodic_dropped += periodic_discarded;
+    tl_nextion_diagnostics.persistence_snapshot_dropped += snapshot_discarded;
+    /* HAL invokes TxCplt only after TC; before that an in-flight command must
+       remain untouched.  Once TC has happened its ACK can be safely ignored
+       and its queue slot retired. */
+    if (!tx_busy && tl_nextion_cancel_waiting_tx(
+            &protocol, TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_PERIODIC) |
+                       TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_SNAPSHOT))) {
+        ++tl_nextion_diagnostics.persistence_ack_cancelled;
+        tl_nextion_set_ack_quarantine(&protocol, true);
+        persistence_ack_quarantine_until_ms = now_ms + TL_NEXTION_ACK_TIMEOUT_MS;
+    }
+    if (binding_reply_pending) {
+        if (!persistence_mandatory_reported) {
+            ++tl_nextion_diagnostics.persistence_mandatory_blocked;
+            persistence_mandatory_reported = true;
+        }
+        return;
+    }
+    if (!tx_busy && protocol.tx_count == 0U && !protocol.tx_waiting_ack &&
+        !tl_nextion_ack_quarantined(&protocol)) {
+        persistence_state = TL_NEXTION_PERSISTENCE_QUIESCENT;
+        persistence_quiescent_ms = now_ms;
+    }
 }
 
 static void tl_nextion_arm_rx(void) {
@@ -73,6 +147,7 @@ static void tl_nextion_request_snapshot(uint16_t request_id) {
 static void tl_nextion_event(const TlNextionEvent *event, void *context) {
     (void)context;
     if (event->kind == TL_NEXTION_EVENT_ACK) {
+        if (tl_nextion_ack_quarantined(&protocol)) return;
         if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) &&
             snapshot_transfer.waiting_ack) {
             tl_nextion_snapshot_transfer_ack(&snapshot_transfer);
@@ -107,11 +182,7 @@ static void tl_nextion_event(const TlNextionEvent *event, void *context) {
             ++tl_nextion_diagnostics.link_resets;
             tl_nextion_cancel_tx(&protocol);
             tx_busy = false;
-            if (tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
-                tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
-                ++tl_nextion_diagnostics.snapshot_aborted;
-            }
-            snapshot_start_pending = false;
+            tl_nextion_abort_snapshot();
         }
         if (event->kind == TL_NEXTION_EVENT_PAGE) {
             current_page = event->value;
@@ -132,14 +203,22 @@ static bool tl_nextion_queue_value(const char *component, const char *value) {
     char command[TL_NEXTION_TX_COMMAND_CAPACITY];
     int length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, value);
     return length > 0 && (size_t)length < sizeof(command) &&
-           tl_nextion_queue_text(&protocol, command);
+           tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_PERIODIC);
 }
 
 static bool tl_nextion_queue_number(const char *component, uint32_t value) {
     char command[TL_NEXTION_TX_COMMAND_CAPACITY];
     int length = snprintf(command, sizeof(command), "%s.val=%lu", component, (unsigned long)value);
     return length > 0 && (size_t)length < sizeof(command) &&
-           tl_nextion_queue_text(&protocol, command);
+           tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_PERIODIC);
+}
+
+static bool tl_nextion_queue_number_class(const char *component, uint32_t value,
+                                          TlNextionTxClass kind) {
+    char command[TL_NEXTION_TX_COMMAND_CAPACITY];
+    int length = snprintf(command, sizeof(command), "%s.val=%lu", component, (unsigned long)value);
+    return length > 0 && (size_t)length < sizeof(command) &&
+           tl_nextion_queue_text_class(&protocol, command, kind);
 }
 
 static void tl_nextion_pump_binding_reply(void) {
@@ -155,7 +234,10 @@ static void tl_nextion_pump_binding_reply(void) {
                  binding_reply.code == TL_BIND_REPLY_COMMITTED ||
                  binding_reply.code == TL_BIND_REPLY_OK ? 0U : binding_reply.code) :
             binding_reply.request_id;
-    if (tl_nextion_queue_number(fields[binding_reply_step], value)) binding_reply_waiting_ack = true;
+    if (tl_nextion_queue_number_class(fields[binding_reply_step], value,
+                                      TL_NEXTION_TX_CLASS_BINDING)) {
+        binding_reply_waiting_ack = true;
+    }
 }
 
 static void tl_nextion_pump_channel_snapshot(TlDs18b20Service *service, uint32_t now_ms) {
@@ -174,7 +256,7 @@ static void tl_nextion_pump_channel_snapshot(TlDs18b20Service *service, uint32_t
     if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer) ||
         snapshot_transfer.waiting_ack || protocol.tx_count != 0U || tx_busy) return;
     if (!tl_nextion_snapshot_transfer_next(&snapshot_transfer, command) ||
-        !tl_nextion_queue_text(&protocol, command)) {
+        !tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_SNAPSHOT)) {
         tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
         ++tl_nextion_diagnostics.snapshot_aborted;
     }
@@ -262,6 +344,17 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
     memset(&snapshot_transfer, 0, sizeof(snapshot_transfer));
     snapshot_start_pending = false;
     snapshot_generation = 0U;
+    persistence_prepare = false;
+    persistence_tx_baseline = 0U;
+    persistence_state = TL_NEXTION_PERSISTENCE_NORMAL;
+    persistence_ack_quarantine_until_ms = 0U;
+    persistence_tx_last_complete_ms = now_ms;
+    persistence_quiescent_ms = 0U;
+    persistence_mandatory_reported = false;
+    persistence_periodic_dropped_baseline = 0U;
+    persistence_snapshot_dropped_baseline = 0U;
+    persistence_ack_cancelled_baseline = 0U;
+    persistence_mandatory_blocked_baseline = 0U;
     tl_nextion_arm_rx();
 }
 
@@ -270,6 +363,7 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
     tl_nextion_diagnostics.rx_overflows = protocol.rx_overflows;
     tl_nextion_diagnostics.invalid_frames = protocol.protocol_errors;
     tl_nextion_arm_rx();
+    tl_nextion_service_persistence(now_ms);
     if (protocol.tx_waiting_ack && !tx_busy && tl_nextion_time_reached(now_ms, tx_ack_deadline_ms)) {
         tl_nextion_drop_current_tx(&protocol);
         ++tl_nextion_diagnostics.tx_errors;
@@ -281,7 +375,7 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
             binding_reply_waiting_ack = false;
         }
     }
-    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer) && !snapshot_start_pending &&
+    if (!tl_nextion_transport_paused() && !tl_nextion_snapshot_transfer_active(&snapshot_transfer) && !snapshot_start_pending &&
         (refresh_requested || tl_nextion_time_reached(now_ms, next_update_ms))) {
         if (!refresh_active) {
             refresh_active = true;
@@ -291,16 +385,23 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
         }
     }
     (void)current_page; /* mon.v* are global components, safe across page changes. */
-    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer) && !snapshot_start_pending) {
+    if (!tl_nextion_transport_paused() && !tl_nextion_snapshot_transfer_active(&snapshot_transfer) && !snapshot_start_pending) {
         tl_nextion_pump_snapshot(service, now_ms);
     }
     /* A reply already accepted before a read request has priority; otherwise
        snapshot_start_pending could wait forever for it to drain. */
-    if (!tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
+    if ((!tl_nextion_transport_paused() ||
+         (persistence_state == TL_NEXTION_PERSISTENCE_QUIESCING &&
+          !tl_nextion_ack_quarantined(&protocol))) &&
+        !tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
         tl_nextion_pump_binding_reply();
     }
-    tl_nextion_pump_channel_snapshot(service, now_ms);
-    tl_nextion_start_tx(now_ms);
+    if (!tl_nextion_transport_paused()) tl_nextion_pump_channel_snapshot(service, now_ms);
+    if (!tl_nextion_transport_paused() ||
+        (persistence_state == TL_NEXTION_PERSISTENCE_QUIESCING && binding_reply_pending &&
+         !tl_nextion_ack_quarantined(&protocol))) {
+        tl_nextion_start_tx(now_ms);
+    }
 }
 
 void tl_nextion_stm32_rx_complete(void) {
@@ -311,6 +412,7 @@ void tl_nextion_stm32_rx_complete(void) {
 
 void tl_nextion_stm32_tx_complete(void) {
     tx_busy = false;
+    persistence_tx_last_complete_ms = HAL_GetTick();
 }
 
 void tl_nextion_stm32_uart_error(void) {
@@ -319,4 +421,70 @@ void tl_nextion_stm32_uart_error(void) {
     ++tl_nextion_diagnostics.uart_errors;
     (void)HAL_UART_AbortReceive_IT(&huart1);
     tl_nextion_arm_rx();
+}
+
+bool tl_nextion_stm32_can_persist(void) {
+    return persistence_state == TL_NEXTION_PERSISTENCE_QUIESCENT && !tx_busy &&
+           protocol.tx_count == 0U && !protocol.tx_waiting_ack && !binding_reply_pending &&
+           !snapshot_start_pending && !refresh_active &&
+           !tl_nextion_snapshot_transfer_active(&snapshot_transfer);
+}
+
+void tl_nextion_stm32_prepare_persistence(void) {
+    if (persistence_prepare) return;
+    persistence_tx_baseline = tl_nextion_diagnostics.tx_commands;
+    persistence_periodic_dropped_baseline = tl_nextion_diagnostics.persistence_periodic_dropped;
+    persistence_snapshot_dropped_baseline = tl_nextion_diagnostics.persistence_snapshot_dropped;
+    persistence_ack_cancelled_baseline = tl_nextion_diagnostics.persistence_ack_cancelled;
+    persistence_mandatory_blocked_baseline = tl_nextion_diagnostics.persistence_mandatory_blocked;
+    persistence_prepare = true;
+    persistence_state = TL_NEXTION_PERSISTENCE_QUIESCING;
+    persistence_mandatory_reported = false;
+    /* Periodic data are disposable; an incomplete requested snapshot is
+       deliberately aborted so the HMI retries instead of receiving a lie. */
+    refresh_active = false;
+    refresh_requested = false;
+    tl_nextion_abort_snapshot();
+}
+
+void tl_nextion_stm32_resume_after_persistence(uint32_t now_ms) {
+    persistence_prepare = false;
+    if (tl_nextion_ack_quarantined(&protocol) &&
+        !tl_nextion_time_reached(now_ms, persistence_ack_quarantine_until_ms)) {
+        persistence_state = TL_NEXTION_PERSISTENCE_RESUMING;
+    } else {
+        tl_nextion_set_ack_quarantine(&protocol, false);
+        persistence_state = TL_NEXTION_PERSISTENCE_NORMAL;
+        refresh_requested = true;
+        next_update_ms = now_ms;
+    }
+}
+
+void tl_nextion_stm32_get_persistence_snapshot(TlNextionPersistenceSnapshot *snapshot,
+                                               uint32_t now_ms) {
+    if (snapshot == NULL) return;
+    snapshot->tx_count = protocol.tx_count;
+    snapshot->tx_busy = tx_busy;
+    snapshot->waiting_ack = protocol.tx_waiting_ack;
+    snapshot->binding_reply_pending = binding_reply_pending;
+    snapshot->snapshot_active = snapshot_start_pending ||
+                                tl_nextion_snapshot_transfer_active(&snapshot_transfer);
+    snapshot->refresh_active = refresh_active;
+    snapshot->preparing_persistence = persistence_prepare;
+    snapshot->ack_quarantined = tl_nextion_ack_quarantined(&protocol);
+    snapshot->persistence_state = (uint8_t)persistence_state;
+    snapshot->ack_wait_ms = protocol.tx_waiting_ack ?
+        (uint32_t)(now_ms - (tx_ack_deadline_ms - TL_NEXTION_ACK_TIMEOUT_MS)) : 0U;
+    snapshot->tx_commands_after_prepare = tl_nextion_diagnostics.tx_commands -
+                                          persistence_tx_baseline;
+    snapshot->periodic_commands_dropped = tl_nextion_diagnostics.persistence_periodic_dropped -
+                                          persistence_periodic_dropped_baseline;
+    snapshot->snapshot_commands_dropped = tl_nextion_diagnostics.persistence_snapshot_dropped -
+                                          persistence_snapshot_dropped_baseline;
+    snapshot->periodic_acks_cancelled = tl_nextion_diagnostics.persistence_ack_cancelled -
+                                        persistence_ack_cancelled_baseline;
+    snapshot->mandatory_messages_blocking = tl_nextion_diagnostics.persistence_mandatory_blocked -
+                                            persistence_mandatory_blocked_baseline;
+    snapshot->tx_last_complete_ms = persistence_tx_last_complete_ms;
+    snapshot->quiescent_ms = persistence_quiescent_ms;
 }

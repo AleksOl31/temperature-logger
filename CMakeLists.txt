@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TL_BUILD_FIRMWARE "Собрать прошивку STM32" OFF)
 option(TL_ENABLE_NUCLEO_LD2 "Включить индикацию циклов DS18B20 на PA5/LD2" ON)
+option(TL_ENABLE_FLASH_DIAGNOSTICS "Разрешить одноразовый Flash mailbox для стенда" OFF)
 
 if(TL_ENABLE_NUCLEO_LD2)
   set(TL_ENABLE_NUCLEO_LD2_VALUE 1)
@@ -19,10 +20,15 @@ add_library(tl_model STATIC
   App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
   App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c
   App/src/nextion_protocol.c App/src/nextion_display.c App/src/channel_service.c
-  App/src/channel_snapshot.c App/src/nextion_snapshot_transfer.c)
+  App/src/channel_snapshot.c App/src/nextion_snapshot_transfer.c App/src/config_journal.c App/src/flash_stm32.c App/src/flash_diagnostic.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(tl_model PRIVATE TL_ENABLE_NUCLEO_LD2=${TL_ENABLE_NUCLEO_LD2_VALUE})
+if(TL_ENABLE_FLASH_DIAGNOSTICS)
+  target_compile_definitions(tl_model PRIVATE TL_ENABLE_FLASH_DIAGNOSTICS=1)
+else()
+  target_compile_definitions(tl_model PRIVATE TL_ENABLE_FLASH_DIAGNOSTICS=0)
+endif()
 
 if(NOT TL_BUILD_FIRMWARE)
   enable_testing()
@@ -52,6 +58,18 @@ if(NOT TL_BUILD_FIRMWARE)
   target_link_libraries(nextion_snapshot_transfer_test PRIVATE tl_model)
   target_compile_options(nextion_snapshot_transfer_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME nextion_snapshot_transfer COMMAND nextion_snapshot_transfer_test)
+  add_executable(config_journal_test tests/host/config_journal_test.c)
+  target_link_libraries(config_journal_test PRIVATE tl_model)
+  target_compile_options(config_journal_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME config_journal COMMAND config_journal_test)
+  add_executable(flash_stm32_test tests/host/flash_stm32_test.c)
+  target_link_libraries(flash_stm32_test PRIVATE tl_model)
+  target_compile_options(flash_stm32_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME flash_stm32 COMMAND flash_stm32_test)
+  add_executable(flash_diagnostic_test tests/host/flash_diagnostic_test.c)
+  target_link_libraries(flash_diagnostic_test PRIVATE tl_model)
+  target_compile_options(flash_diagnostic_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME flash_diagnostic COMMAND flash_diagnostic_test)
   return()
 endif()
 
@@ -97,4 +115,5 @@ add_custom_command(TARGET temperature_logger.elf POST_BUILD
   COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:temperature_logger.elf> ${CMAKE_BINARY_DIR}/temperature_logger.hex
   COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:temperature_logger.elf> ${CMAKE_BINARY_DIR}/temperature_logger.bin
   COMMAND ${CMAKE_SIZE} $<TARGET_FILE:temperature_logger.elf>
+  COMMAND ${CMAKE_COMMAND} -DMAP_FILE=${CMAKE_BINARY_DIR}/temperature_logger.map -P ${CMAKE_SOURCE_DIR}/cmake/check_flash_map.cmake
   VERBATIM)

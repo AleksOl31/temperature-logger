@@ -54,6 +54,8 @@ TlChannelResult tl_channel_draft_assign(TlChannelModel *model, uint8_t channel,
                                         const TlDs18b20Rom *rom, bool replace);
 TlChannelResult tl_channel_draft_remove(TlChannelModel *model, uint8_t channel);
 TlChannelResult tl_channel_apply_draft(TlChannelModel *model);
+TlChannelResult tl_channel_validate_configuration(
+    const TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT]);
 void tl_channel_refresh_measurements(TlChannelModel *model, const TlDs18b20Service *service,
                                      uint32_t now_ms);
 

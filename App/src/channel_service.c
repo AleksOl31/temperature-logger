@@ -16,6 +16,11 @@ static TlBindingReplyCode map_result(TlChannelResult result) {
 void tl_channel_service_init(TlChannelService *service, TlChannelModel *model) {
     memset(service, 0, sizeof(*service)); service->model = model;
 }
+void tl_channel_service_set_persistence(TlChannelService *service, const TlChannelPersistence *persistence) {
+    if (service == NULL) return;
+    memset(&service->persistence, 0, sizeof(service->persistence));
+    if (persistence != NULL) service->persistence = *persistence;
+}
 static uint32_t fingerprint(const TlNextionEvent *event) {
     uint32_t value = 2166136261U;
     const uint8_t *bytes = (const uint8_t *)event;
@@ -38,7 +43,17 @@ TlBindingReply tl_channel_service_handle(TlChannelService *service, const TlNext
     }
     switch (event->binding_action) {
     case TL_NEXTION_BIND_BEGIN: tl_channel_begin_draft(service->model); reply.code = TL_BIND_REPLY_OK; break;
-    case TL_NEXTION_BIND_COMMIT: result = tl_channel_apply_draft(service->model); reply.code = map_result(result); if (result == TL_CHANNEL_RESULT_OK) { reply.code = TL_BIND_REPLY_COMMITTED; reply.committed_changed = true; } break;
+    case TL_NEXTION_BIND_COMMIT:
+        result = service->model->draft_active ?
+            tl_channel_validate_configuration(service->model->draft) : TL_CHANNEL_RESULT_DRAFT_INACTIVE;
+        if (result != TL_CHANNEL_RESULT_OK) { reply.code = map_result(result); break; }
+        if (service->persistence.save != NULL &&
+            !service->persistence.save(service->persistence.context, service->model->draft)) {
+            reply.code = TL_BIND_REPLY_STORAGE; break;
+        }
+        result = tl_channel_apply_draft(service->model); reply.code = map_result(result);
+        if (result == TL_CHANNEL_RESULT_OK) { reply.code = TL_BIND_REPLY_COMMITTED; reply.committed_changed = true; }
+        break;
     case TL_NEXTION_BIND_CANCEL: tl_channel_cancel_draft(service->model); reply.code = TL_BIND_REPLY_OK; break;
     case TL_NEXTION_BIND_ASSIGN: result = tl_channel_draft_assign(service->model, (uint8_t)(event->channel - 1U), &event->rom, false); reply.code = map_result(result); break;
     case TL_NEXTION_BIND_REPLACE: result = tl_channel_draft_assign(service->model, (uint8_t)(event->channel - 1U), &event->rom, true); reply.code = map_result(result); break;

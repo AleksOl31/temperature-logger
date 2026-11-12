@@ -5,11 +5,24 @@
 #include "nextion_stm32.h"
 #include "channel_model.h"
 #include "channel_service.h"
+#include "config_journal.h"
+#include "flash_stm32.h"
+#include "flash_diagnostic.h"
+#include "microsecond_time.h"
 
 #include <stddef.h>
+#include <string.h>
 
 volatile uint32_t tl_diag_reset_request;
 volatile uint32_t tl_diag_reset_ack_count;
+volatile TlFlashDiagnosticMailbox tl_diag_flash_mailbox;
+volatile TlFlashDiagnosticResult tl_diag_flash_result;
+volatile TlFlashDiagnosticPrepareSnapshot tl_diag_persist_prepare;
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+volatile TlPreflightDiagnosticRequest tl_diag_preflight_request;
+volatile TlPreflightDiagnosticResult tl_diag_preflight_result;
+volatile TlPreflightDiagnosticSnapshot tl_diag_preflight_snapshot;
+#endif
 
 void tl_app_process_diagnostic_requests(TlDs18b20Service *service) {
     if (service != NULL && tl_diag_reset_request != 0U) {
@@ -27,6 +40,407 @@ static TlDs18b20Service ds18b20_service;
 static TlChannelModel channel_model;
 static TlChannelService channel_service;
 static TlPollIndicator poll_indicator;
+static TlFlashStm32 config_flash;
+static TlConfigJournal config_journal;
+static TlConfigJournalDiagnostics config_journal_diagnostics;
+static uint32_t config_save_deferred_cycles;
+static TlFlashDiagnosticGate flash_diagnostic_gate;
+static bool flash_diagnostic_commit_armed;
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static uint32_t flash_diagnostic_pending_started_ms;
+static bool flash_diagnostic_last_ds_paused;
+static TlPreflightDiagnosticGate preflight_diagnostic_gate;
+static uint32_t preflight_pending_started_ms;
+static bool preflight_conflict_blocks_flash;
+#endif
+
+enum {
+    TL_FLASH_DIAG_PREPARE_TIMEOUT_MS = 3000U,
+    TL_FLASH_PREFLIGHT_ACK_QUARANTINE_MS = 500U
+};
+
+static bool tl_app_persist_configuration(void *context,
+    const TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT]) {
+    TlConfigJournalStatus status;
+    (void)context;
+    /* This callback runs only from tl_app_poll(), never from USART1 IRQ.
+       The controlled pause prevents a new Convert T.  Authorization stays
+       default-deny until the separately approved hardware procedure. */
+    if (!flash_diagnostic_commit_armed ||
+        !tl_ds18b20_is_persistence_paused(&ds18b20_service) ||
+        !tl_nextion_stm32_can_persist()) {
+        ++config_save_deferred_cycles;
+        return false;
+    }
+    if (!tl_flash_stm32_authorize_writes(&config_flash, true)) {
+        tl_ds18b20_resume_after_persistence(&ds18b20_service, HAL_GetTick());
+        return false;
+    }
+    {
+        uint32_t started_us = tl_microseconds_now();
+        uint32_t program_before = config_flash.total_program_us;
+        status = tl_config_journal_save(&config_journal, configuration,
+                                        &config_journal_diagnostics);
+        tl_diag_flash_result.commit_elapsed_us =
+            tl_microseconds_elapsed(started_us, tl_microseconds_now());
+        tl_diag_flash_result.program_elapsed_us =
+            config_flash.total_program_us - program_before;
+        tl_diag_flash_result.erase_elapsed_us = config_flash.last_erase_us;
+        tl_diag_flash_result.verify_elapsed_us = tl_diag_flash_result.commit_elapsed_us -
+            tl_diag_flash_result.program_elapsed_us - tl_diag_flash_result.erase_elapsed_us;
+    }
+    tl_flash_stm32_revoke_writes(&config_flash);
+    tl_ds18b20_resume_after_persistence(&ds18b20_service, HAL_GetTick());
+    tl_nextion_stm32_resume_after_persistence(HAL_GetTick());
+    return status == TL_CONFIG_JOURNAL_OK;
+}
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static void tl_app_copy_flash_mailbox(TlFlashDiagnosticMailbox *destination) {
+    const volatile uint8_t *source = (const volatile uint8_t *)&tl_diag_flash_mailbox;
+    uint8_t *target = (uint8_t *)destination;
+    for (size_t i = 0U; i < sizeof(*destination); ++i) target[i] = source[i];
+}
+
+static void tl_app_copy_preflight_request(TlPreflightDiagnosticRequest *destination) {
+    const volatile uint8_t *source = (const volatile uint8_t *)&tl_diag_preflight_request;
+    uint8_t *target = (uint8_t *)destination;
+    for (size_t i = 0U; i < sizeof(*destination); ++i) target[i] = source[i];
+}
+
+static bool tl_app_preflight_request_is_staged(const TlPreflightDiagnosticRequest *request) {
+    return request->confirm_magic == 0U && request->cancel_magic == 0U;
+}
+
+static TlBindingReply tl_app_diagnostic_binding(uint16_t request_id,
+    TlNextionBindingAction action, uint8_t channel,
+    const TlChannelConfiguration *configuration) {
+    TlNextionEvent event;
+    memset(&event, 0, sizeof(event));
+    event.kind = TL_NEXTION_EVENT_BINDING;
+    event.request_id = request_id;
+    event.binding_action = action;
+    event.channel = channel;
+    if (configuration != NULL) {
+        event.rom = configuration->rom;
+        event.value = configuration->enabled ? 1U : 0U;
+        memcpy(event.name, configuration->name, sizeof(configuration->name));
+    }
+    return tl_channel_service_handle(&channel_service, &event);
+}
+
+static bool tl_app_flash_request_is_staged(const TlFlashDiagnosticMailbox *request) {
+    return request->confirm_magic == 0U && request->cancel_magic == 0U;
+}
+
+static void tl_app_end_flash_prepare(uint32_t now_ms) {
+    tl_ds18b20_resume_after_persistence(&ds18b20_service, now_ms);
+    tl_nextion_stm32_resume_after_persistence(now_ms);
+}
+
+static void tl_app_capture_prepare(bool terminal, uint32_t now_ms,
+                                   uint32_t completion_code) {
+    TlNextionPersistenceSnapshot uart;
+    TlFlashDiagnosticPrepareSnapshot *snapshot =
+        (TlFlashDiagnosticPrepareSnapshot *)&tl_diag_persist_prepare;
+    uint32_t now_us = tl_microseconds_now();
+    tl_nextion_stm32_get_persistence_snapshot(&uart, now_ms);
+    ++snapshot->poll_count;
+    if (snapshot->ds_prepare_us == 0U) snapshot->ds_prepare_us = now_us;
+    if (snapshot->uart_prepare_us == 0U) snapshot->uart_prepare_us = now_us;
+    if (tl_ds18b20_is_persistence_paused(&ds18b20_service)) {
+        if (!flash_diagnostic_last_ds_paused) ++snapshot->ds_idle_transitions;
+        if (!snapshot->ds_ready_seen) { snapshot->ds_ready_seen = true; snapshot->ds_ready_us = now_us; }
+        flash_diagnostic_last_ds_paused = true;
+    } else flash_diagnostic_last_ds_paused = false;
+    if (tl_nextion_stm32_can_persist() && !snapshot->uart_ready_seen) {
+        snapshot->uart_ready_seen = true; snapshot->uart_ready_us = now_us;
+    }
+    if (snapshot->ds_ready_seen && snapshot->uart_ready_seen && !snapshot->both_ready_seen) {
+        snapshot->both_ready_seen = true; snapshot->both_ready_us = now_us;
+    }
+    snapshot->final_not_ready_bits = 0U;
+    if (!tl_ds18b20_is_persistence_paused(&ds18b20_service)) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_DS_NOT_PAUSED;
+    if (uart.tx_busy) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_TX_BUSY;
+    if (uart.tx_count != 0U) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_TX_QUEUED;
+    if (uart.waiting_ack) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_ACK_WAIT;
+    if (uart.binding_reply_pending) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_BINDING;
+    if (uart.snapshot_active) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_SNAPSHOT;
+    if (uart.refresh_active) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_REFRESH;
+    if (uart.ack_quarantined) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_ACK_QUARANTINE;
+    snapshot->final_ds_state = (uint8_t)ds18b20_service.state;
+    snapshot->final_tx_count = uart.tx_count;
+    snapshot->final_tx_busy = uart.tx_busy;
+    snapshot->final_waiting_ack = uart.waiting_ack;
+    snapshot->final_snapshot_active = uart.snapshot_active;
+    snapshot->final_refresh_active = uart.refresh_active;
+    snapshot->final_ack_quarantined = uart.ack_quarantined;
+    snapshot->final_uart_persistence_state = uart.persistence_state;
+    snapshot->tx_commands_after_prepare = uart.tx_commands_after_prepare;
+    snapshot->ack_timeouts = tl_nextion_diagnostics.tx_errors;
+    snapshot->periodic_commands_dropped = uart.periodic_commands_dropped;
+    snapshot->snapshot_commands_dropped = uart.snapshot_commands_dropped;
+    snapshot->periodic_acks_cancelled = uart.periodic_acks_cancelled;
+    snapshot->mandatory_messages_blocking = uart.mandatory_messages_blocking;
+    snapshot->tx_last_complete_ms = uart.tx_last_complete_ms;
+    snapshot->quiescent_ms = uart.quiescent_ms;
+    if (terminal) {
+        snapshot->pending_exited_us = now_us;
+        snapshot->pending_wait_ms = (uint32_t)(now_ms - flash_diagnostic_pending_started_ms);
+        snapshot->completion_code = completion_code;
+    }
+}
+
+static void tl_app_capture_preflight(bool terminal, uint32_t now_ms,
+                                     uint32_t completion_code) {
+    TlNextionPersistenceSnapshot uart;
+    TlPreflightDiagnosticSnapshot *snapshot =
+        (TlPreflightDiagnosticSnapshot *)&tl_diag_preflight_snapshot;
+    uint32_t now_us = tl_microseconds_now();
+    tl_nextion_stm32_get_persistence_snapshot(&uart, now_ms);
+    ++snapshot->poll_count;
+    if (tl_ds18b20_is_persistence_paused(&ds18b20_service) && !snapshot->ds_ready_seen) {
+        snapshot->ds_ready_seen = true;
+        snapshot->ds_ready_us = now_us;
+    }
+    if (tl_nextion_stm32_can_persist() && !snapshot->uart_ready_seen) {
+        snapshot->uart_ready_seen = true;
+        snapshot->uart_ready_us = now_us;
+    }
+    if (snapshot->ds_ready_seen && snapshot->uart_ready_seen && !snapshot->both_ready_seen) {
+        snapshot->both_ready_seen = true;
+        snapshot->both_ready_us = now_us;
+    }
+    snapshot->final_not_ready_bits = 0U;
+    if (!tl_ds18b20_is_persistence_paused(&ds18b20_service)) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_DS_NOT_PAUSED;
+    if (uart.tx_busy) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_TX_BUSY;
+    if (uart.tx_count != 0U) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_TX_QUEUED;
+    if (uart.waiting_ack) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_ACK_WAIT;
+    if (uart.binding_reply_pending) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_BINDING;
+    if (uart.snapshot_active) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_SNAPSHOT;
+    if (uart.refresh_active) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_REFRESH;
+    if (uart.ack_quarantined) snapshot->final_not_ready_bits |= TL_FLASH_PREPARE_UART_ACK_QUARANTINE;
+    snapshot->final_ds_state = (uint8_t)ds18b20_service.state;
+    snapshot->final_tx_count = uart.tx_count;
+    snapshot->final_tx_busy = uart.tx_busy;
+    snapshot->final_waiting_ack = uart.waiting_ack;
+    snapshot->final_ack_quarantined = uart.ack_quarantined;
+    snapshot->final_uart_persistence_state = uart.persistence_state;
+    snapshot->periodic_commands_dropped = uart.periodic_commands_dropped;
+    snapshot->periodic_acks_cancelled = uart.periodic_acks_cancelled;
+    snapshot->mandatory_messages_blocking = uart.mandatory_messages_blocking;
+    snapshot->tx_last_complete_ms = uart.tx_last_complete_ms;
+    snapshot->quiescent_ms = uart.quiescent_ms;
+    snapshot->ack_quarantine_duration_ms = uart.periodic_acks_cancelled != 0U ?
+        TL_FLASH_PREFLIGHT_ACK_QUARANTINE_MS : 0U;
+    if (terminal) {
+        snapshot->pending_exited_us = now_us;
+        snapshot->pending_wait_ms = (uint32_t)(now_ms - preflight_pending_started_ms);
+        snapshot->completion_code = completion_code;
+    }
+}
+
+static bool tl_app_preflight_pending(void) {
+    return tl_diag_preflight_result.state == TL_PREFLIGHT_DIAG_PENDING;
+}
+
+static void tl_app_finish_preflight(TlPreflightDiagnosticState state,
+                                    uint32_t code, uint32_t now_ms) {
+    tl_app_capture_preflight(true, now_ms, code);
+    tl_app_end_flash_prepare(now_ms);
+    tl_preflight_diagnostic_finish(&preflight_diagnostic_gate,
+                                   (TlPreflightDiagnosticResult *)&tl_diag_preflight_result,
+                                   state, code);
+    tl_diag_preflight_snapshot.services_resumed = true;
+}
+
+/* A simultaneous diagnostic owner is a terminal safety fault for this boot.
+ * If a real COMMIT had already reached PENDING, it may have paused both
+ * services; release them and clear its non-consuming pending gate before
+ * latching the conflict.  No journal/Flash call is possible afterwards. */
+static void tl_app_reject_diagnostic_conflict(uint16_t preflight_request_id,
+                                              uint32_t now_ms) {
+    if (tl_diag_flash_result.state == TL_FLASH_DIAG_PENDING) {
+        tl_flash_diagnostic_cancel_pending(&flash_diagnostic_gate,
+                                           tl_diag_flash_result.request_id,
+                                           (TlFlashDiagnosticResult *)&tl_diag_flash_result);
+    }
+    flash_diagnostic_commit_armed = false;
+    tl_app_end_flash_prepare(now_ms);
+    preflight_conflict_blocks_flash = true;
+    if (preflight_diagnostic_gate.pending) {
+        tl_preflight_diagnostic_finish(&preflight_diagnostic_gate,
+            (TlPreflightDiagnosticResult *)&tl_diag_preflight_result,
+            TL_PREFLIGHT_DIAG_REJECTED, TL_FLASH_DIAG_RESULT_INVALID_REQUEST);
+    } else {
+        tl_diag_preflight_result.state = TL_PREFLIGHT_DIAG_REJECTED;
+        tl_diag_preflight_result.result = TL_FLASH_DIAG_RESULT_INVALID_REQUEST;
+        tl_diag_preflight_result.request_id = preflight_request_id;
+        tl_diag_preflight_result.services_resumed = true;
+    }
+    tl_diag_preflight_snapshot.services_resumed = true;
+}
+
+static void tl_app_process_preflight_diagnostic(void) {
+    TlPreflightDiagnosticRequest request;
+    TlFlashDiagnosticMailbox flash_request;
+    uint32_t now_ms = HAL_GetTick();
+    tl_app_copy_preflight_request(&request);
+    if (tl_diag_preflight_result.state != TL_PREFLIGHT_DIAG_PENDING) {
+        if (tl_diag_preflight_result.state != TL_PREFLIGHT_DIAG_IDLE &&
+            request.request_id == tl_diag_preflight_result.request_id) return;
+        if ((request.arm_magic == 0U && request.confirm_magic == 0U &&
+             request.cancel_magic == 0U) || tl_app_preflight_request_is_staged(&request)) return;
+        if (request.cancel_magic == TL_PREFLIGHT_DIAG_CANCEL_MAGIC) {
+            tl_diag_preflight_result.state = TL_PREFLIGHT_DIAG_CANCELLED;
+            tl_diag_preflight_result.request_id = request.request_id;
+            tl_diag_preflight_result.services_resumed = true;
+            return;
+        }
+        tl_app_copy_flash_mailbox(&flash_request);
+        if (tl_flash_diagnostic_is_active(tl_diag_flash_result.state) ||
+            tl_flash_diagnostic_request_claims_commit(&flash_request,
+                                                      tl_diag_flash_result.state)) {
+            tl_app_reject_diagnostic_conflict(request.request_id, now_ms);
+            return;
+        }
+        if (!tl_preflight_diagnostic_start(&preflight_diagnostic_gate, &request, true,
+                                            (TlPreflightDiagnosticResult *)&tl_diag_preflight_result)) return;
+        preflight_pending_started_ms = now_ms;
+        memset((void *)&tl_diag_preflight_snapshot, 0, sizeof(tl_diag_preflight_snapshot));
+        tl_diag_preflight_snapshot.request_id = request.request_id;
+        tl_diag_preflight_snapshot.pending_started_us = tl_microseconds_now();
+        return;
+    }
+    if (request.cancel_magic == TL_PREFLIGHT_DIAG_CANCEL_MAGIC) {
+        tl_app_finish_preflight(TL_PREFLIGHT_DIAG_CANCELLED, TL_FLASH_DIAG_RESULT_NONE, now_ms);
+        return;
+    }
+    tl_app_copy_flash_mailbox(&flash_request);
+    if (tl_flash_diagnostic_is_active(tl_diag_flash_result.state) ||
+        tl_flash_diagnostic_request_claims_commit(&flash_request,
+                                                  tl_diag_flash_result.state) ||
+        request.request_id != tl_diag_preflight_result.request_id ||
+        request.arm_magic != TL_PREFLIGHT_DIAG_ARM_MAGIC ||
+        request.confirm_magic != TL_PREFLIGHT_DIAG_CONFIRM_MAGIC) {
+        tl_app_capture_preflight(true, now_ms, TL_FLASH_DIAG_RESULT_INVALID_REQUEST);
+        tl_app_reject_diagnostic_conflict(request.request_id, now_ms);
+        return;
+    }
+    tl_ds18b20_request_persistence_pause(&ds18b20_service);
+    tl_nextion_stm32_prepare_persistence();
+    tl_app_capture_preflight(false, now_ms, TL_FLASH_DIAG_RESULT_NONE);
+    if ((uint32_t)(now_ms - preflight_pending_started_ms) >=
+        TL_FLASH_DIAG_PREPARE_TIMEOUT_MS) {
+        tl_app_finish_preflight(TL_PREFLIGHT_DIAG_TIMEOUT,
+                                TL_FLASH_DIAG_RESULT_WAIT_TIMEOUT, now_ms);
+        return;
+    }
+    if (tl_ds18b20_is_persistence_paused(&ds18b20_service) &&
+        tl_nextion_stm32_can_persist()) {
+        tl_app_finish_preflight(TL_PREFLIGHT_DIAG_READY, TL_FLASH_DIAG_RESULT_NONE, now_ms);
+    }
+}
+
+static void tl_app_run_flash_diagnostic_commit(const TlFlashDiagnosticMailbox *request,
+                                               const TlChannelConfiguration *configuration,
+                                               uint8_t channel_index) {
+    TlBindingReply reply;
+    flash_diagnostic_commit_armed = false;
+    reply = tl_app_diagnostic_binding(request->request_id, TL_NEXTION_BIND_BEGIN, 0U, NULL);
+    if (reply.code == TL_BIND_REPLY_OK)
+        reply = tl_app_diagnostic_binding((uint16_t)(request->request_id + 1U),
+                                          TL_NEXTION_BIND_REPLACE,
+                                          (uint8_t)(channel_index + 1U), configuration);
+    if (reply.code == TL_BIND_REPLY_DRAFT)
+        reply = tl_app_diagnostic_binding((uint16_t)(request->request_id + 2U),
+                                          TL_NEXTION_BIND_NAME,
+                                          (uint8_t)(channel_index + 1U), configuration);
+    if (reply.code == TL_BIND_REPLY_DRAFT)
+        reply = tl_app_diagnostic_binding((uint16_t)(request->request_id + 3U),
+                                          TL_NEXTION_BIND_ENABLE,
+                                          (uint8_t)(channel_index + 1U), configuration);
+    flash_diagnostic_commit_armed = reply.code == TL_BIND_REPLY_DRAFT;
+    if (flash_diagnostic_commit_armed)
+        reply = tl_app_diagnostic_binding((uint16_t)(request->request_id + 4U),
+                                          TL_NEXTION_BIND_COMMIT, 0U, NULL);
+    flash_diagnostic_commit_armed = false;
+    tl_flash_diagnostic_finish(&flash_diagnostic_gate,
+        (TlFlashDiagnosticResult *)&tl_diag_flash_result,
+        reply.code == TL_BIND_REPLY_COMMITTED, (uint32_t)reply.code);
+}
+
+static void tl_app_process_flash_diagnostic(void) {
+    TlFlashDiagnosticMailbox request;
+    TlChannelConfiguration configuration;
+    uint8_t channel_index;
+    uint32_t now_ms = HAL_GetTick();
+    if (tl_app_preflight_pending() || preflight_conflict_blocks_flash) return;
+    if (tl_diag_flash_result.state == TL_FLASH_DIAG_EXECUTING ||
+        tl_diag_flash_result.state == TL_FLASH_DIAG_SUCCESS ||
+        tl_diag_flash_result.state == TL_FLASH_DIAG_FAILED ||
+        tl_diag_flash_result.state == TL_FLASH_DIAG_CANCELLED ||
+        tl_diag_flash_result.state == TL_FLASH_DIAG_REJECTED) return;
+    tl_app_copy_flash_mailbox(&request);
+    if (tl_diag_flash_result.state == TL_FLASH_DIAG_IDLE) {
+        /* All-zero and partially staged mailbox fields are harmless.  GDB
+           may fill payload and arm magic before confirm magic is written. */
+        if ((request.arm_magic == 0U && request.confirm_magic == 0U &&
+             request.cancel_magic == 0U) || tl_app_flash_request_is_staged(&request)) return;
+        if (request.cancel_magic == TL_FLASH_DIAG_CANCEL_MAGIC) {
+            tl_diag_flash_result.state = TL_FLASH_DIAG_CANCELLED;
+            tl_diag_flash_result.request_id = request.request_id;
+            return;
+        }
+        if (!tl_flash_diagnostic_start_pending(&flash_diagnostic_gate, &request, true,
+                                               &configuration, &channel_index,
+                                               (TlFlashDiagnosticResult *)&tl_diag_flash_result)) return;
+        flash_diagnostic_pending_started_ms = now_ms;
+        memset((void *)&tl_diag_persist_prepare, 0, sizeof(tl_diag_persist_prepare));
+        tl_diag_persist_prepare.request_id = request.request_id;
+        tl_diag_persist_prepare.pending_started_us = tl_microseconds_now();
+        flash_diagnostic_last_ds_paused = false;
+        return;
+    }
+    /* PENDING does not consume the one permitted COMMIT.  First keep 1-Wire
+       from starting another cycle, then drain/cancel display traffic. */
+    if (request.cancel_magic == TL_FLASH_DIAG_CANCEL_MAGIC) {
+        tl_flash_diagnostic_cancel_pending(&flash_diagnostic_gate, request.request_id,
+                                           (TlFlashDiagnosticResult *)&tl_diag_flash_result);
+        tl_app_end_flash_prepare(now_ms);
+        return;
+    }
+    if (!tl_flash_diagnostic_validate(&request, &configuration, &channel_index) ||
+        request.request_id != tl_diag_flash_result.request_id) {
+        tl_diag_flash_result.state = TL_FLASH_DIAG_REJECTED;
+        tl_diag_flash_result.result = TL_FLASH_DIAG_RESULT_INVALID_REQUEST;
+        tl_app_end_flash_prepare(now_ms);
+        return;
+    }
+    tl_ds18b20_request_persistence_pause(&ds18b20_service);
+    tl_nextion_stm32_prepare_persistence();
+    tl_app_capture_prepare(false, now_ms, TL_FLASH_DIAG_RESULT_NONE);
+    if ((uint32_t)(now_ms - flash_diagnostic_pending_started_ms) >=
+        TL_FLASH_DIAG_PREPARE_TIMEOUT_MS) {
+        tl_app_capture_prepare(true, now_ms, TL_FLASH_DIAG_RESULT_WAIT_TIMEOUT);
+        tl_flash_diagnostic_timeout_pending(&flash_diagnostic_gate, request.request_id,
+                                            (TlFlashDiagnosticResult *)&tl_diag_flash_result);
+        tl_app_end_flash_prepare(now_ms);
+        return;
+    }
+    if (!tl_ds18b20_is_persistence_paused(&ds18b20_service) ||
+        !tl_nextion_stm32_can_persist()) return;
+    if (!tl_flash_diagnostic_begin_execute(&flash_diagnostic_gate, request.request_id,
+                                           (TlFlashDiagnosticResult *)&tl_diag_flash_result)) {
+        tl_app_end_flash_prepare(now_ms);
+        return;
+    }
+    tl_app_run_flash_diagnostic_commit(&request, &configuration, channel_index);
+    tl_app_end_flash_prepare(HAL_GetTick());
+}
+#else
+static void tl_app_process_flash_diagnostic(void) { }
+#endif
 
 static void tl_app_set_poll_led(void *context, bool on) {
     (void)context;
@@ -44,9 +458,26 @@ void tl_app_init(void) {
     TlOneWireBus bus = tl_onewire_stm32_bus();
     tl_poll_indicator_init(&poll_indicator, TL_ENABLE_NUCLEO_LD2 != 0,
                            tl_app_set_poll_led, NULL);
-    (void)tl_ds18b20_init(&ds18b20_service, &bus, NULL, HAL_GetTick());
     tl_channel_model_init(&channel_model);
+    tl_flash_stm32_init(&config_flash);
+    (void)tl_flash_stm32_configure_power_monitor(&config_flash);
+    /* Default-deny: this Stage does not permit physical erase/program. */
+    tl_flash_stm32_revoke_writes(&config_flash);
+    if (tl_config_journal_init(&config_journal, tl_flash_stm32_backend(&config_flash))) {
+        (void)tl_config_journal_load_model(&config_journal, &channel_model,
+                                           &config_journal_diagnostics);
+    }
     tl_channel_service_init(&channel_service, &channel_model);
+    tl_flash_diagnostic_gate_init(&flash_diagnostic_gate);
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    tl_preflight_diagnostic_gate_init(&preflight_diagnostic_gate);
+    preflight_conflict_blocks_flash = false;
+#endif
+    {
+        TlChannelPersistence persistence = { NULL, tl_app_persist_configuration };
+        tl_channel_service_set_persistence(&channel_service, &persistence);
+    }
+    (void)tl_ds18b20_init(&ds18b20_service, &bus, NULL, HAL_GetTick());
     tl_ds18b20_set_cycle_started_callback(&ds18b20_service,
                                           tl_poll_indicator_cycle_started,
                                           &poll_indicator);
@@ -56,6 +487,10 @@ void tl_app_init(void) {
 
 void tl_app_poll(void) {
 #ifdef TL_TARGET_STM32
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    tl_app_process_preflight_diagnostic();
+#endif
+    tl_app_process_flash_diagnostic();
     tl_ds18b20_poll(&ds18b20_service, HAL_GetTick());
     tl_channel_refresh_measurements(&channel_model, &ds18b20_service, HAL_GetTick());
     tl_app_process_diagnostic_requests(&ds18b20_service);

@@ -2,11 +2,20 @@
 #define TL_APP_H
 
 #include "ds18b20.h"
+#include "flash_diagnostic.h"
 
 #include <stdint.h>
 
 extern volatile uint32_t tl_diag_reset_request;
 extern volatile uint32_t tl_diag_reset_ack_count;
+extern volatile TlFlashDiagnosticMailbox tl_diag_flash_mailbox;
+extern volatile TlFlashDiagnosticResult tl_diag_flash_result;
+extern volatile TlFlashDiagnosticPrepareSnapshot tl_diag_persist_prepare;
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+extern volatile TlPreflightDiagnosticRequest tl_diag_preflight_request;
+extern volatile TlPreflightDiagnosticResult tl_diag_preflight_result;
+extern volatile TlPreflightDiagnosticSnapshot tl_diag_preflight_snapshot;
+#endif
 
 void tl_app_init(void);
 void tl_app_poll(void);

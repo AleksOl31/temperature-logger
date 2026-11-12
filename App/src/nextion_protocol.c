@@ -191,7 +191,8 @@ void tl_nextion_poll(TlNextionProtocol *protocol) {
     }
 }
 
-bool tl_nextion_queue_text(TlNextionProtocol *protocol, const char *text) {
+bool tl_nextion_queue_text_class(TlNextionProtocol *protocol, const char *text,
+                                 TlNextionTxClass kind) {
     TlNextionTxCommand *command;
     size_t length = strlen(text);
     if (length + 3U > TL_NEXTION_TX_COMMAND_CAPACITY ||
@@ -200,12 +201,17 @@ bool tl_nextion_queue_text(TlNextionProtocol *protocol, const char *text) {
         return false;
     }
     command = &protocol->tx[protocol->tx_head];
+    command->kind = (uint8_t)kind;
     memcpy(command->data, text, length);
     memset(command->data + length, 0xFF, 3U);
     command->length = (uint8_t)(length + 3U);
     protocol->tx_head = (uint8_t)((protocol->tx_head + 1U) % TL_NEXTION_TX_CAPACITY);
     ++protocol->tx_count;
     return true;
+}
+
+bool tl_nextion_queue_text(TlNextionProtocol *protocol, const char *text) {
+    return tl_nextion_queue_text_class(protocol, text, TL_NEXTION_TX_CLASS_OTHER);
 }
 
 const TlNextionTxCommand *tl_nextion_current_tx(const TlNextionProtocol *protocol) {
@@ -221,7 +227,8 @@ void tl_nextion_mark_tx_started(TlNextionProtocol *protocol) {
 
 void tl_nextion_ack(TlNextionProtocol *protocol, bool accepted) {
     (void)accepted;
-    if (protocol->tx_count > 0U) {
+    if (!protocol->ack_quarantined && protocol->tx_waiting_ack &&
+        protocol->tx_count > 0U) {
         protocol->tx_tail = (uint8_t)((protocol->tx_tail + 1U) % TL_NEXTION_TX_CAPACITY);
         --protocol->tx_count;
     }
@@ -237,6 +244,52 @@ void tl_nextion_cancel_tx(TlNextionProtocol *protocol) {
     protocol->tx_tail = 0U;
     protocol->tx_count = 0U;
     protocol->tx_waiting_ack = false;
+}
+
+uint8_t tl_nextion_discard_queued_tx(TlNextionProtocol *protocol, uint8_t class_mask) {
+    TlNextionTxCommand kept[TL_NEXTION_TX_CAPACITY];
+    uint8_t kept_count = 0U;
+    uint8_t discarded = 0U;
+    uint8_t index;
+    uint8_t count;
+    if (protocol == NULL) return 0U;
+    index = protocol->tx_tail;
+    count = protocol->tx_count;
+    for (uint8_t offset = 0U; offset < count; ++offset) {
+        TlNextionTxCommand *command = &protocol->tx[index];
+        bool current_waiting = offset == 0U && protocol->tx_waiting_ack;
+        if (!current_waiting && (class_mask & TL_NEXTION_TX_CLASS_MASK(command->kind)) != 0U) {
+            ++discarded;
+        } else {
+            kept[kept_count++] = *command;
+        }
+        index = (uint8_t)((index + 1U) % TL_NEXTION_TX_CAPACITY);
+    }
+    if (discarded != 0U) {
+        for (uint8_t item = 0U; item < kept_count; ++item) protocol->tx[item] = kept[item];
+        protocol->tx_tail = 0U;
+        protocol->tx_head = (uint8_t)(kept_count % TL_NEXTION_TX_CAPACITY);
+        protocol->tx_count = kept_count;
+        protocol->tx_dropped += discarded;
+    }
+    return discarded;
+}
+
+bool tl_nextion_cancel_waiting_tx(TlNextionProtocol *protocol, uint8_t class_mask) {
+    if (protocol == NULL || !protocol->tx_waiting_ack || protocol->tx_count == 0U ||
+        (class_mask & TL_NEXTION_TX_CLASS_MASK(protocol->tx[protocol->tx_tail].kind)) == 0U) {
+        return false;
+    }
+    tl_nextion_drop_current_tx(protocol);
+    return true;
+}
+
+void tl_nextion_set_ack_quarantine(TlNextionProtocol *protocol, bool enabled) {
+    if (protocol != NULL) protocol->ack_quarantined = enabled;
+}
+
+bool tl_nextion_ack_quarantined(const TlNextionProtocol *protocol) {
+    return protocol != NULL && protocol->ack_quarantined;
 }
 
 bool tl_nextion_format_text(uint8_t *out, size_t capacity, const char *component,

@@ -1,0 +1,8 @@
+if(NOT EXISTS "${MAP_FILE}")
+  message(FATAL_ERROR "Link map was not generated")
+endif()
+file(READ "${MAP_FILE}" map)
+if(NOT map MATCHES "__config_journal_sector6_start__ = 0x0?8040000")
+  message(FATAL_ERROR "Reserved journal sector symbols are absent from link map")
+endif()
+message(STATUS "Flash map reserves sectors 6-7 for configuration journal")

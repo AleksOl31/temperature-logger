@@ -15,7 +15,8 @@ static bool draft_has_rom(const TlChannelModel *model, uint8_t skip, const TlDs1
     return false;
 }
 
-static TlChannelResult validate(const TlChannelConfiguration *table) {
+TlChannelResult tl_channel_validate_configuration(
+    const TlChannelConfiguration table[TL_LOGICAL_CHANNEL_COUNT]) {
     for (uint8_t i = 0U; i < TL_LOGICAL_CHANNEL_COUNT; ++i) {
         if (!table[i].assigned) continue;
         if (!tl_ds18b20_rom_is_valid(&table[i].rom)) return TL_CHANNEL_RESULT_INVALID_ROM;
@@ -83,7 +84,7 @@ TlChannelResult tl_channel_apply_draft(TlChannelModel *model) {
     TlChannelResult result;
     if (model == NULL) return TL_CHANNEL_RESULT_INVALID_ARGUMENT;
     if (!model->draft_active) return TL_CHANNEL_RESULT_DRAFT_INACTIVE;
-    result = validate(model->draft);
+    result = tl_channel_validate_configuration(model->draft);
     if (result == TL_CHANNEL_RESULT_OK) { memcpy(model->committed, model->draft, sizeof(model->committed)); model->draft_active = false; }
     return result;
 }

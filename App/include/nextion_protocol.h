@@ -57,9 +57,19 @@ typedef struct {
 typedef void (*TlNextionEventCallback)(const TlNextionEvent *event, void *context);
 
 typedef struct {
+    uint8_t kind;
     uint8_t data[TL_NEXTION_TX_COMMAND_CAPACITY];
     uint8_t length;
 } TlNextionTxCommand;
+
+typedef enum {
+    TL_NEXTION_TX_CLASS_OTHER = 0U,
+    TL_NEXTION_TX_CLASS_PERIODIC = 1U,
+    TL_NEXTION_TX_CLASS_SNAPSHOT = 2U,
+    TL_NEXTION_TX_CLASS_BINDING = 3U
+} TlNextionTxClass;
+
+#define TL_NEXTION_TX_CLASS_MASK(kind) (1U << (uint8_t)(kind))
 
 typedef struct {
     uint8_t rx[TL_NEXTION_RX_CAPACITY];
@@ -74,6 +84,7 @@ typedef struct {
     uint8_t tx_tail;
     uint8_t tx_count;
     bool tx_waiting_ack;
+    bool ack_quarantined;
     uint32_t tx_dropped;
     uint32_t protocol_errors;
     TlNextionEventCallback callback;
@@ -86,11 +97,20 @@ void tl_nextion_init(TlNextionProtocol *protocol, TlNextionEventCallback callbac
 void tl_nextion_rx_isr(TlNextionProtocol *protocol, uint8_t byte);
 void tl_nextion_poll(TlNextionProtocol *protocol);
 bool tl_nextion_queue_text(TlNextionProtocol *protocol, const char *text);
+bool tl_nextion_queue_text_class(TlNextionProtocol *protocol, const char *text,
+                                 TlNextionTxClass kind);
 const TlNextionTxCommand *tl_nextion_current_tx(const TlNextionProtocol *protocol);
 void tl_nextion_mark_tx_started(TlNextionProtocol *protocol);
 void tl_nextion_ack(TlNextionProtocol *protocol, bool accepted);
 void tl_nextion_drop_current_tx(TlNextionProtocol *protocol);
 void tl_nextion_cancel_tx(TlNextionProtocol *protocol);
+/* Discards queued, not-yet-transmitted commands of selected classes.  A
+   command already waiting for ACK is preserved for the caller to close only
+   after its physical UART transmission has completed. */
+uint8_t tl_nextion_discard_queued_tx(TlNextionProtocol *protocol, uint8_t class_mask);
+bool tl_nextion_cancel_waiting_tx(TlNextionProtocol *protocol, uint8_t class_mask);
+void tl_nextion_set_ack_quarantine(TlNextionProtocol *protocol, bool enabled);
+bool tl_nextion_ack_quarantined(const TlNextionProtocol *protocol);
 
 /* Builds a Nextion text-property assignment, including FF FF FF. */
 bool tl_nextion_format_text(uint8_t *out, size_t capacity, const char *component,

@@ -452,6 +452,9 @@ void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms) {
     if (service == NULL || !service->running) {
         return;
     }
+    if (service->persistence_paused) {
+        return;
+    }
     switch (service->state) {
     case TL_DS18B20_DISCOVERY_START:
         tl_ds18b20_start_candidate(service, now_ms);
@@ -478,12 +481,52 @@ void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms) {
     default:
         break;
     }
+    if (service->persistence_pause_requested) {
+        service->persistence_pause_requested = false;
+        service->persistence_paused = true;
+        ++service->diagnostics.controlled_pause_count;
+        return;
+    }
     if (service->discovery_requested ||
         tl_ds18b20_time_reached(now_ms, service->next_discovery_ms)) {
         tl_ds18b20_start_discovery(service);
     } else if (tl_ds18b20_time_reached(now_ms, service->next_sample_ms)) {
         tl_ds18b20_start_conversion(service, now_ms);
     }
+}
+
+bool tl_ds18b20_is_idle(const TlDs18b20Service *service) {
+    return service != NULL && service->running &&
+           service->state == TL_DS18B20_IDLE && !service->persistence_paused;
+}
+
+bool tl_ds18b20_pause_for_persistence(TlDs18b20Service *service) {
+    if (!tl_ds18b20_is_idle(service)) {
+        return false;
+    }
+    service->persistence_paused = true;
+    ++service->diagnostics.controlled_pause_count;
+    return true;
+}
+
+void tl_ds18b20_request_persistence_pause(TlDs18b20Service *service) {
+    if (service != NULL && service->running && !service->persistence_paused) {
+        service->persistence_pause_requested = true;
+    }
+}
+
+bool tl_ds18b20_is_persistence_paused(const TlDs18b20Service *service) {
+    return service != NULL && service->running && service->persistence_paused;
+}
+
+void tl_ds18b20_resume_after_persistence(TlDs18b20Service *service,
+                                         uint32_t now_ms) {
+    if (service == NULL || !service->persistence_paused) {
+        return;
+    }
+    service->persistence_paused = false;
+    service->persistence_pause_requested = false;
+    service->next_sample_ms = now_ms;
 }
 
 void tl_ds18b20_request_discovery(TlDs18b20Service *service) {
