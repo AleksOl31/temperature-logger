@@ -6,15 +6,13 @@
 #ifdef TL_TARGET_STM32
 #include "stm32f4xx_hal.h"
 
-enum { TL_FLASH_SECTOR6_ADDRESS = 0x08040000U, TL_FLASH_SECTOR7_ADDRESS = 0x08060000U };
-
 static bool bounds(uint8_t sector, uint32_t offset, size_t length) {
     return sector < TL_CONFIG_JOURNAL_SECTOR_COUNT && (offset & 3U) == 0U &&
            (length & 3U) == 0U && length != 0U && offset <= TL_CONFIG_JOURNAL_SECTOR_SIZE &&
            length <= TL_CONFIG_JOURNAL_SECTOR_SIZE - offset;
 }
 static uint32_t address(uint8_t sector, uint32_t offset) {
-    return (sector == 0U ? TL_FLASH_SECTOR6_ADDRESS : TL_FLASH_SECTOR7_ADDRESS) + offset;
+    return (sector == 0U ? TL_FLASH_STM32_SECTOR6_ADDRESS : TL_FLASH_STM32_SECTOR7_ADDRESS) + offset;
 }
 static bool stm_read(void *context, uint8_t sector, uint32_t offset, uint8_t *destination, size_t length) {
     TlFlashStm32 *f = context;
@@ -134,3 +132,17 @@ bool tl_flash_stm32_writes_are_authorized(const TlFlashStm32 *flash) {
     return flash != NULL && flash->writes_enabled;
 }
 const TlConfigFlash *tl_flash_stm32_backend(const TlFlashStm32 *flash) { return flash == NULL ? NULL : &flash->flash; }
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+bool tl_flash_stm32_sector7_bounds_valid(void) {
+    return TL_FLASH_STM32_SECTOR7_ADDRESS == 0x08060000U &&
+           (uint32_t)TL_FLASH_STM32_CONFIG_SECTOR_SIZE == (uint32_t)TL_CONFIG_JOURNAL_SECTOR_SIZE &&
+           TL_FLASH_STM32_SECTOR7_ADDRESS + TL_FLASH_STM32_CONFIG_SECTOR_SIZE == 0x08080000U;
+}
+
+bool tl_flash_stm32_erase_sector7_only(TlFlashStm32 *flash) {
+    if (flash == NULL || !tl_flash_stm32_sector7_bounds_valid()) return false;
+    /* Backend index 1 is hard-mapped above to physical STM32 sector 7. */
+    return flash->flash.erase_sector(flash->flash.context, 1U);
+}
+#endif

@@ -6,7 +6,7 @@
 
 typedef struct {
     uint8_t bytes[TL_CONFIG_JOURNAL_SECTOR_COUNT][TL_CONFIG_JOURNAL_SECTOR_SIZE];
-    uint32_t error, program_calls, erase_calls, read_calls;
+    uint32_t error, program_calls, erase_calls, read_calls, now_us;
     uint32_t fail_program_at, fail_erase_at, fail_read_at;
     bool partial_erase;
 } FakeFlash;
@@ -16,13 +16,13 @@ static void fake_init(FakeFlash *flash) {
     memset(flash->bytes, 0xFF, sizeof(flash->bytes));
 }
 static bool fake_read(void *context, uint8_t sector, uint32_t offset, uint8_t *out, size_t length) {
-    FakeFlash *f = context; ++f->read_calls;
+    FakeFlash *f = context; ++f->read_calls; f->now_us += 3U;
     if (sector >= 2U || offset > TL_CONFIG_JOURNAL_SECTOR_SIZE || length > TL_CONFIG_JOURNAL_SECTOR_SIZE - offset ||
         (f->fail_read_at != 0U && f->read_calls == f->fail_read_at)) { f->error = 1U; return false; }
     memcpy(out, &f->bytes[sector][offset], length); return true;
 }
 static bool fake_program(void *context, uint8_t sector, uint32_t offset, const uint8_t *in, size_t length) {
-    FakeFlash *f = context; ++f->program_calls;
+    FakeFlash *f = context; ++f->program_calls; f->now_us += 7U;
     if (sector >= 2U || (offset & 3U) != 0U || (length & 3U) != 0U || length == 0U ||
         offset > TL_CONFIG_JOURNAL_SECTOR_SIZE || length > TL_CONFIG_JOURNAL_SECTOR_SIZE - offset ||
         (f->fail_program_at != 0U && f->program_calls == f->fail_program_at)) { f->error = 2U; return false; }
@@ -31,7 +31,7 @@ static bool fake_program(void *context, uint8_t sector, uint32_t offset, const u
     return true;
 }
 static bool fake_erase(void *context, uint8_t sector) {
-    FakeFlash *f = context; ++f->erase_calls;
+    FakeFlash *f = context; ++f->erase_calls; f->now_us += 200000U;
     if (sector >= 2U || (f->fail_erase_at != 0U && f->erase_calls == f->fail_erase_at)) {
         if (sector < 2U && f->partial_erase) memset(f->bytes[sector], 0xFF, TL_CONFIG_JOURNAL_SECTOR_SIZE / 2U);
         f->error = 4U; return false;
@@ -39,6 +39,9 @@ static bool fake_erase(void *context, uint8_t sector) {
     memset(f->bytes[sector], 0xFF, TL_CONFIG_JOURNAL_SECTOR_SIZE); return true;
 }
 static uint32_t fake_error(void *context) { return ((FakeFlash *)context)->error; }
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static uint32_t fake_now_us(void *context) { return ((FakeFlash *)context)->now_us; }
+#endif
 static void put_u32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8U); p[2] = (uint8_t)(v >> 16U); p[3] = (uint8_t)(v >> 24U); }
 static TlConfigFlash backend(FakeFlash *f) {
     TlConfigFlash result = { f, fake_read, fake_program, fake_erase, fake_error }; return result;
@@ -89,6 +92,22 @@ static void test_crc_partial_and_previous(void) {
 static void test_rollover_and_erase_interruption(void) {
     FakeFlash f; TlConfigJournal j; TlConfigFlash b; TlChannelConfiguration c[10], before[10], after[10];
     fake_init(&f); b = backend(&f); assert(tl_config_journal_init(&j, &b)); config(c, 3U);
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    {
+        TlConfigJournalTiming timing;
+        tl_config_journal_set_timing_source(&j, fake_now_us, &f, &timing);
+        for (uint16_t i = 0U; i < TL_CONFIG_JOURNAL_RECORD_CAPACITY; ++i) {
+            c[0].name[1] = (uint8_t)(i & 0x7FU); c[0].name[2] = 0U;
+            assert(tl_config_journal_save(&j, c, NULL) == TL_CONFIG_JOURNAL_OK);
+        }
+        memcpy(before, c, sizeof(before)); config(after, 8U);
+        f.fail_erase_at = f.erase_calls + 2U; f.partial_erase = true;
+        assert(tl_config_journal_save(&j, after, NULL) == TL_CONFIG_JOURNAL_OK);
+        assert(timing.rollover && timing.erase_spare_us == 200000U &&
+               timing.erase_old_us == 200000U && timing.program_cfg_us != 0U &&
+               timing.verify_cfg_us != 0U);
+    }
+#else
     for (uint16_t i = 0U; i < TL_CONFIG_JOURNAL_RECORD_CAPACITY; ++i) {
         c[0].name[1] = (uint8_t)(i & 0x7FU); c[0].name[2] = 0U;
         assert(tl_config_journal_save(&j, c, NULL) == TL_CONFIG_JOURNAL_OK);
@@ -96,6 +115,7 @@ static void test_rollover_and_erase_interruption(void) {
     memcpy(before, c, sizeof(before)); config(after, 8U);
     f.fail_erase_at = f.erase_calls + 2U; f.partial_erase = true;
     assert(tl_config_journal_save(&j, after, NULL) == TL_CONFIG_JOURNAL_OK);
+#endif
     expect_load(&j, after); /* target committed before stale source erase */
     (void)before;
 }

@@ -10,6 +10,11 @@ extern volatile uint32_t tl_diag_reset_request;
 extern volatile uint32_t tl_diag_reset_ack_count;
 extern volatile TlFlashDiagnosticMailbox tl_diag_flash_mailbox;
 extern volatile TlFlashDiagnosticResult tl_diag_flash_result;
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+extern volatile TlNormalCommitTiming tl_diag_normal_commit_timing;
+extern volatile TlEraseOnlyDiagnosticMailbox tl_diag_erase_only_mailbox;
+extern volatile TlEraseOnlyDiagnosticResult tl_diag_erase_only_result;
+#endif
 extern volatile TlFlashDiagnosticPrepareSnapshot tl_diag_persist_prepare;
 #if TL_ENABLE_FLASH_DIAGNOSTICS
 extern volatile TlPreflightDiagnosticRequest tl_diag_preflight_request;

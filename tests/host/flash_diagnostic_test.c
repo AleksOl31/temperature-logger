@@ -25,6 +25,16 @@ static TlPreflightDiagnosticRequest valid_preflight(uint16_t request_id) {
     return request;
 }
 
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static TlEraseOnlyDiagnosticMailbox valid_erase_only(uint16_t request_id) {
+    TlEraseOnlyDiagnosticMailbox mailbox = {0};
+    mailbox.arm_magic = TL_ERASE_ONLY_DIAG_ARM_MAGIC;
+    mailbox.confirm_magic = TL_ERASE_ONLY_DIAG_CONFIRM_MAGIC;
+    mailbox.request_id = request_id;
+    return mailbox;
+}
+#endif
+
 int main(void) {
     TlFlashDiagnosticGate gate;
     TlFlashDiagnosticMailbox mailbox = valid_mailbox();
@@ -146,5 +156,54 @@ int main(void) {
         assert(!tl_flash_diagnostic_is_active(flash_result.state));
         assert(!tl_flash_diagnostic_request_claims_commit(&mailbox, flash_result.state));
     }
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    /* Erase-only uses a mailbox without an address or sector field.  Its
+       state machine is deliberately one-shot and is independent of the
+       non-writing preflight gate. */
+    {
+        TlEraseOnlyDiagnosticGate erase_gate;
+        TlEraseOnlyDiagnosticResult erase_result = {0};
+        TlEraseOnlyDiagnosticMailbox erase = valid_erase_only(801U);
+        tl_erase_only_diagnostic_gate_init(&erase_gate);
+        assert(erase_result.state == TL_FLASH_DIAG_IDLE); /* default-deny after reset */
+        assert(!tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, false, &erase_result));
+        assert(erase_result.state == TL_FLASH_DIAG_REJECTED && !erase_gate.pending &&
+               !erase_gate.consumed);
+
+        erase = valid_erase_only(802U);
+        erase.confirm_magic = 0U;
+        assert(!tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
+        assert(erase_result.state == TL_FLASH_DIAG_REJECTED && !erase_gate.pending);
+        erase = valid_erase_only(803U);
+        erase.confirm_magic ^= 1U;
+        assert(!tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
+        assert(erase_result.state == TL_FLASH_DIAG_REJECTED && !erase_gate.pending);
+
+        erase = valid_erase_only(804U);
+        assert(tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
+        assert(erase_result.state == TL_FLASH_DIAG_PENDING && erase_gate.pending &&
+               !erase_gate.consumed);
+        /* Preparation timeout cannot reach the execute/erase transition. */
+        tl_erase_only_diagnostic_timeout_pending(&erase_gate, erase.request_id, &erase_result);
+        assert(erase_result.state == TL_FLASH_DIAG_FAILED &&
+               erase_result.result == TL_FLASH_DIAG_RESULT_WAIT_TIMEOUT && erase_gate.consumed);
+        assert(!tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
+
+        /* A terminal timeout consumes this diagnostic session.  A fresh
+           session is represented by a new gate after reset. */
+        tl_erase_only_diagnostic_gate_init(&erase_gate);
+        erase = valid_erase_only(805U);
+        assert(tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
+        assert(tl_erase_only_diagnostic_begin_execute(&erase_gate, erase.request_id, &erase_result));
+        assert(erase_gate.consumed && erase_result.state == TL_FLASH_DIAG_EXECUTING);
+        tl_erase_only_diagnostic_finish(&erase_gate, &erase_result,
+                                        TL_FLASH_DIAG_SUCCESS, TL_FLASH_DIAG_RESULT_NONE);
+        assert(erase_result.state == TL_FLASH_DIAG_SUCCESS && !erase_gate.pending);
+        /* Duplicate delivery, including the same ID after success, is inert. */
+        assert(!tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
+        assert(erase_result.state == TL_FLASH_DIAG_REJECTED);
+    }
+#endif
     return 0;
 }

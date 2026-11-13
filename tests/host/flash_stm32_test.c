@@ -20,6 +20,13 @@ int main(void) {
     assert(!backend->program(backend->context, 2U, 0U, word, sizeof(word)));
     assert(!backend->erase_sector(backend->context, 0U));
     assert(!backend->erase_sector(backend->context, 2U));
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    assert(tl_flash_stm32_sector7_bounds_valid());
+    /* The host backend cannot erase, but the erase-only API has no caller
+       supplied sector and therefore cannot select sector 6. */
+    assert(!tl_flash_stm32_erase_sector7_only(&flash));
+    assert(flash.successful_erases == 0U && flash.failed_erases == 0U);
+#endif
     tl_flash_stm32_revoke_writes(&flash);
     assert(!tl_flash_stm32_writes_are_authorized(&flash));
     return 0;

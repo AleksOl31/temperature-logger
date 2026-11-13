@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef TL_ENABLE_FLASH_DIAGNOSTICS
+#define TL_ENABLE_FLASH_DIAGNOSTICS 0
+#endif
+
 enum {
     TL_CONFIG_JOURNAL_SECTOR_SIZE = 128U * 1024U,
     TL_CONFIG_JOURNAL_SECTOR_COUNT = 2U,
@@ -40,7 +44,29 @@ typedef struct {
 typedef struct {
     TlConfigFlash flash;
     bool initialized;
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    uint32_t (*timing_now_us)(void *context);
+    void *timing_context;
+    struct TlConfigJournalTiming *timing;
+#endif
 } TlConfigJournal;
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+/* Times are deliberately observational: the journal uses them only in a
+ * diagnostics-enabled image and never makes a persistence decision from one. */
+typedef struct TlConfigJournalTiming {
+    uint32_t erase_spare_us;
+    uint32_t program_cfg_us;
+    uint32_t verify_cfg_us;
+    uint32_t erase_old_us;
+    bool rollover;
+} TlConfigJournalTiming;
+
+void tl_config_journal_set_timing_source(TlConfigJournal *journal,
+                                         uint32_t (*now_us)(void *context),
+                                         void *context,
+                                         TlConfigJournalTiming *timing);
+#endif
 
 typedef struct {
     TlConfigJournalStatus status;

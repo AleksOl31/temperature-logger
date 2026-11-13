@@ -6,6 +6,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef TL_ENABLE_FLASH_DIAGNOSTICS
+#define TL_ENABLE_FLASH_DIAGNOSTICS 0
+#endif
+
 enum {
     TL_FLASH_DIAG_ARM_MAGIC = 0x464C5348U,     /* FLSH */
     TL_FLASH_DIAG_CONFIRM_MAGIC = 0x3C3A5A71U,
@@ -17,6 +21,14 @@ enum {
     TL_PREFLIGHT_DIAG_CONFIRM_MAGIC = 0x6A3C7E19U,
     TL_PREFLIGHT_DIAG_CANCEL_MAGIC = 0x5046434EU  /* PFCN */
 };
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+enum {
+    TL_ERASE_ONLY_DIAG_ARM_MAGIC = 0x45523741U,     /* ER7A */
+    TL_ERASE_ONLY_DIAG_CONFIRM_MAGIC = 0x7B51C2E4U,
+    TL_ERASE_ONLY_DIAG_CANCEL_MAGIC = 0x45523743U   /* ER7C */
+};
+#endif
 
 typedef enum {
     TL_FLASH_DIAG_IDLE = 0U,
@@ -31,7 +43,10 @@ typedef enum {
 enum {
     TL_FLASH_DIAG_RESULT_NONE = 0U,
     TL_FLASH_DIAG_RESULT_INVALID_REQUEST = 1U,
-    TL_FLASH_DIAG_RESULT_WAIT_TIMEOUT = 2U
+    TL_FLASH_DIAG_RESULT_WAIT_TIMEOUT = 2U,
+    TL_FLASH_DIAG_RESULT_FLASH_DENIED = 3U,
+    TL_FLASH_DIAG_RESULT_ERASE_FAILED = 4U,
+    TL_FLASH_DIAG_RESULT_CONFLICT = 5U
 };
 
 typedef struct {
@@ -54,6 +69,52 @@ typedef struct {
     uint32_t verify_elapsed_us;
     uint32_t erase_elapsed_us;
 } TlFlashDiagnosticResult;
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+typedef struct {
+    uint32_t arm_magic;
+    uint32_t confirm_magic;
+    uint32_t cancel_magic;
+    uint16_t request_id;
+} TlEraseOnlyDiagnosticMailbox;
+
+typedef struct {
+    TlFlashDiagnosticState state;
+    uint32_t result;
+    uint16_t request_id;
+    uint32_t request_started_us;
+    uint32_t prepare_ds18b20_us;
+    uint32_t prepare_usart1_us;
+    uint32_t erase_sector7_us;
+    uint32_t resume_us;
+    uint32_t total_us;
+    uint32_t flash_error;
+    bool services_resumed;
+    bool flash_locked_after;
+    bool pvd_configured;
+    bool pvdo_active;
+} TlEraseOnlyDiagnosticResult;
+#endif
+
+/* Observational timing for a normal Nextion-originated COMMIT.  All values
+ * are TIM2 microseconds and use unsigned subtraction across one wrap. */
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+typedef struct {
+    uint32_t request_started_us;
+    uint32_t prepare_ds18b20_us;
+    uint32_t prepare_usart1_us;
+    uint32_t prepare_both_us;
+    uint32_t erase_spare_us;
+    uint32_t program_cfg_us;
+    uint32_t verify_cfg_us;
+    uint32_t erase_old_us;
+    uint32_t journal_total_us;
+    uint32_t resume_us;
+    uint32_t response_queued_us;
+    bool active;
+    bool rollover;
+} TlNormalCommitTiming;
+#endif
 
 typedef enum {
     TL_PREFLIGHT_DIAG_IDLE = 0U,
@@ -123,6 +184,15 @@ typedef struct {
     uint16_t last_request_id;
 } TlFlashDiagnosticGate;
 
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+typedef struct {
+    bool consumed;
+    bool pending;
+    bool seen_request;
+    uint16_t last_request_id;
+} TlEraseOnlyDiagnosticGate;
+#endif
+
 typedef struct {
     bool pending;
     uint16_t last_request_id;
@@ -157,6 +227,28 @@ void tl_flash_diagnostic_finish(TlFlashDiagnosticGate *gate,
 bool tl_flash_diagnostic_request_claims_commit(const TlFlashDiagnosticMailbox *mailbox,
                                                TlFlashDiagnosticState state);
 bool tl_flash_diagnostic_is_active(TlFlashDiagnosticState state);
+
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+void tl_erase_only_diagnostic_gate_init(TlEraseOnlyDiagnosticGate *gate);
+bool tl_erase_only_diagnostic_start_pending(TlEraseOnlyDiagnosticGate *gate,
+                                            const TlEraseOnlyDiagnosticMailbox *mailbox,
+                                            bool feature_enabled,
+                                            TlEraseOnlyDiagnosticResult *result);
+bool tl_erase_only_diagnostic_begin_execute(TlEraseOnlyDiagnosticGate *gate,
+                                            uint16_t request_id,
+                                            TlEraseOnlyDiagnosticResult *result);
+void tl_erase_only_diagnostic_cancel_pending(TlEraseOnlyDiagnosticGate *gate,
+                                             uint16_t request_id,
+                                             TlEraseOnlyDiagnosticResult *result);
+void tl_erase_only_diagnostic_timeout_pending(TlEraseOnlyDiagnosticGate *gate,
+                                              uint16_t request_id,
+                                              TlEraseOnlyDiagnosticResult *result);
+void tl_erase_only_diagnostic_finish(TlEraseOnlyDiagnosticGate *gate,
+                                     TlEraseOnlyDiagnosticResult *result,
+                                     TlFlashDiagnosticState terminal_state,
+                                     uint32_t code);
+bool tl_erase_only_diagnostic_is_active(TlFlashDiagnosticState state);
+#endif
 
 void tl_preflight_diagnostic_gate_init(TlPreflightDiagnosticGate *gate);
 bool tl_preflight_diagnostic_start(TlPreflightDiagnosticGate *gate,

@@ -3,6 +3,41 @@
 #include <limits.h>
 #include <string.h>
 
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static uint32_t timing_now(const TlConfigJournal *journal) {
+    return journal->timing_now_us == NULL ? 0U : journal->timing_now_us(journal->timing_context);
+}
+
+static void timing_reset(TlConfigJournal *journal) {
+    if (journal->timing != NULL) memset(journal->timing, 0, sizeof(*journal->timing));
+}
+
+static void timing_add(uint32_t *destination, uint32_t start, uint32_t end) {
+    *destination += end - start; /* TIM2-compatible unsigned wrap arithmetic. */
+}
+
+static bool timed_program(TlConfigJournal *journal, uint8_t sector, uint32_t offset,
+                          const uint8_t *source, size_t length) {
+    uint32_t start = timing_now(journal);
+    bool ok = journal->flash.program(journal->flash.context, sector, offset, source, length);
+    if (journal->timing != NULL) timing_add(&journal->timing->program_cfg_us, start, timing_now(journal));
+    return ok;
+}
+
+static bool timed_verify_read(TlConfigJournal *journal, uint8_t sector, uint32_t offset,
+                              uint8_t *destination, size_t length) {
+    uint32_t start = timing_now(journal);
+    bool ok = journal->flash.read(journal->flash.context, sector, offset, destination, length);
+    if (journal->timing != NULL) timing_add(&journal->timing->verify_cfg_us, start, timing_now(journal));
+    return ok;
+}
+#else
+#define timed_program(journal, sector, offset, source, length) \
+    ((journal)->flash.program((journal)->flash.context, (sector), (offset), (source), (length)))
+#define timed_verify_read(journal, sector, offset, destination, length) \
+    ((journal)->flash.read((journal)->flash.context, (sector), (offset), (destination), (length)))
+#endif
+
 enum {
     TL_CONFIG_MAGIC = 0x31474643U, /* CFG1 */
     TL_CONFIG_COMMIT = 0x54494D43U, /* CMIT */
@@ -185,6 +220,19 @@ bool tl_config_journal_init(TlConfigJournal *journal, const TlConfigFlash *flash
     memset(journal, 0, sizeof(*journal)); journal->flash = *flash; journal->initialized = true; return true;
 }
 
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+void tl_config_journal_set_timing_source(TlConfigJournal *journal,
+                                         uint32_t (*now_us)(void *context),
+                                         void *context,
+                                         TlConfigJournalTiming *timing) {
+    if (journal == NULL) return;
+    journal->timing_now_us = now_us;
+    journal->timing_context = context;
+    journal->timing = timing;
+    timing_reset(journal);
+}
+#endif
+
 TlConfigJournalStatus tl_config_journal_load(TlConfigJournal *journal,
     TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT], TlConfigJournalDiagnostics *out) {
     TlConfigJournalScan result; TlConfigJournalStatus status;
@@ -200,12 +248,12 @@ static bool program_record(TlConfigJournal *journal, uint8_t sector, uint16_t sl
     uint32_t offset = (uint32_t)slot * TL_CONFIG_JOURNAL_RECORD_SIZE;
     encode(record, configuration, generation);
     for (uint32_t i = 0U; i < TL_CONFIG_COMMIT_OFFSET; i += 4U)
-        if (!journal->flash.program(journal->flash.context, sector, offset + i, &record[i], 4U)) return false;
-    if (!journal->flash.read(journal->flash.context, sector, offset, verify, TL_CONFIG_COMMIT_OFFSET) ||
+        if (!timed_program(journal, sector, offset + i, &record[i], 4U)) return false;
+    if (!timed_verify_read(journal, sector, offset, verify, TL_CONFIG_COMMIT_OFFSET) ||
         memcmp(record, verify, TL_CONFIG_COMMIT_OFFSET) != 0) return false;
-    if (!journal->flash.program(journal->flash.context, sector, offset + TL_CONFIG_COMMIT_OFFSET,
-                                &record[TL_CONFIG_COMMIT_OFFSET], 4U)) return false;
-    if (!journal->flash.read(journal->flash.context, sector, offset, verify, sizeof(verify))) return false;
+    if (!timed_program(journal, sector, offset + TL_CONFIG_COMMIT_OFFSET,
+                       &record[TL_CONFIG_COMMIT_OFFSET], 4U)) return false;
+    if (!timed_verify_read(journal, sector, offset, verify, sizeof(verify))) return false;
     {
         TlChannelConfiguration decoded[TL_LOGICAL_CHANNEL_COUNT]; uint32_t verified_generation;
         return decode(verify, decoded, &verified_generation) && verified_generation == generation &&
@@ -219,6 +267,9 @@ TlConfigJournalStatus tl_config_journal_save(TlConfigJournal *journal,
     if (journal == NULL || !journal->initialized || !tl_config_journal_validate_configuration(configuration)) {
         return TL_CONFIG_JOURNAL_INVALID_CONFIGURATION;
     }
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    timing_reset(journal);
+#endif
     status = scan(journal, &result);
     if (status == TL_CONFIG_JOURNAL_AMBIGUOUS || status == TL_CONFIG_JOURNAL_CORRUPT || status == TL_CONFIG_JOURNAL_IO_ERROR) {
         diagnostics(journal, &result, status, out); return status;
@@ -233,14 +284,33 @@ TlConfigJournalStatus tl_config_journal_save(TlConfigJournal *journal,
     if (slot >= TL_CONFIG_JOURNAL_RECORD_CAPACITY) {
         uint8_t old = target; target = (uint8_t)(1U - target); slot = 0U;
         /* The old sector holds the latest verified record until new one commits. */
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+        uint32_t erase_started_us = timing_now(journal);
+        if (journal->timing != NULL) journal->timing->rollover = true;
+#endif
         if (!journal->flash.erase_sector(journal->flash.context, target)) {
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+            if (journal->timing != NULL)
+                timing_add(&journal->timing->erase_spare_us, erase_started_us, timing_now(journal));
+#endif
             diagnostics(journal, &result, TL_CONFIG_JOURNAL_IO_ERROR, out); return TL_CONFIG_JOURNAL_IO_ERROR;
         }
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+        if (journal->timing != NULL)
+            timing_add(&journal->timing->erase_spare_us, erase_started_us, timing_now(journal));
+#endif
         if (!program_record(journal, target, slot, configuration, generation)) {
             diagnostics(journal, &result, TL_CONFIG_JOURNAL_VERIFY_ERROR, out); return TL_CONFIG_JOURNAL_VERIFY_ERROR;
         }
         /* Failure or power loss here is safe: target already contains the latest record. */
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+        erase_started_us = timing_now(journal);
+#endif
         (void)journal->flash.erase_sector(journal->flash.context, old);
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+        if (journal->timing != NULL)
+            timing_add(&journal->timing->erase_old_us, erase_started_us, timing_now(journal));
+#endif
     } else if (!program_record(journal, target, slot, configuration, generation)) {
         diagnostics(journal, &result, TL_CONFIG_JOURNAL_VERIFY_ERROR, out); return TL_CONFIG_JOURNAL_VERIFY_ERROR;
     }

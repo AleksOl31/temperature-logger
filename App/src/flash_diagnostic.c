@@ -121,6 +121,88 @@ bool tl_flash_diagnostic_is_active(TlFlashDiagnosticState state) {
     return state == TL_FLASH_DIAG_PENDING || state == TL_FLASH_DIAG_EXECUTING;
 }
 
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static bool erase_only_mailbox_is_valid(const TlEraseOnlyDiagnosticMailbox *mailbox) {
+    return mailbox != NULL && mailbox->request_id != 0U && mailbox->request_id <= 65530U &&
+           mailbox->arm_magic == TL_ERASE_ONLY_DIAG_ARM_MAGIC &&
+           mailbox->confirm_magic == TL_ERASE_ONLY_DIAG_CONFIRM_MAGIC &&
+           mailbox->cancel_magic == 0U;
+}
+
+void tl_erase_only_diagnostic_gate_init(TlEraseOnlyDiagnosticGate *gate) {
+    if (gate != NULL) memset(gate, 0, sizeof(*gate));
+}
+
+bool tl_erase_only_diagnostic_start_pending(TlEraseOnlyDiagnosticGate *gate,
+                                            const TlEraseOnlyDiagnosticMailbox *mailbox,
+                                            bool feature_enabled,
+                                            TlEraseOnlyDiagnosticResult *result) {
+    if (gate == NULL || mailbox == NULL || result == NULL) return false;
+    memset(result, 0, sizeof(*result));
+    result->request_id = mailbox->request_id;
+    if (!feature_enabled || gate->consumed || gate->pending ||
+        (gate->seen_request && gate->last_request_id == mailbox->request_id) ||
+        !erase_only_mailbox_is_valid(mailbox)) {
+        result->state = TL_FLASH_DIAG_REJECTED;
+        result->result = TL_FLASH_DIAG_RESULT_INVALID_REQUEST;
+        return false;
+    }
+    gate->pending = true;
+    gate->seen_request = true;
+    gate->last_request_id = mailbox->request_id;
+    result->state = TL_FLASH_DIAG_PENDING;
+    return true;
+}
+
+bool tl_erase_only_diagnostic_begin_execute(TlEraseOnlyDiagnosticGate *gate,
+                                            uint16_t request_id,
+                                            TlEraseOnlyDiagnosticResult *result) {
+    if (gate == NULL || result == NULL || gate->consumed || !gate->pending ||
+        gate->last_request_id != request_id) return false;
+    gate->pending = false;
+    gate->consumed = true;
+    result->state = TL_FLASH_DIAG_EXECUTING;
+    result->request_id = request_id;
+    result->result = TL_FLASH_DIAG_RESULT_NONE;
+    return true;
+}
+
+void tl_erase_only_diagnostic_cancel_pending(TlEraseOnlyDiagnosticGate *gate,
+                                             uint16_t request_id,
+                                             TlEraseOnlyDiagnosticResult *result) {
+    if (gate == NULL || result == NULL || !gate->pending || gate->last_request_id != request_id) return;
+    gate->pending = false;
+    gate->consumed = true;
+    result->state = TL_FLASH_DIAG_CANCELLED;
+    result->request_id = request_id;
+}
+
+void tl_erase_only_diagnostic_timeout_pending(TlEraseOnlyDiagnosticGate *gate,
+                                              uint16_t request_id,
+                                              TlEraseOnlyDiagnosticResult *result) {
+    if (gate == NULL || result == NULL || !gate->pending || gate->last_request_id != request_id) return;
+    gate->pending = false;
+    gate->consumed = true;
+    result->state = TL_FLASH_DIAG_FAILED;
+    result->request_id = request_id;
+    result->result = TL_FLASH_DIAG_RESULT_WAIT_TIMEOUT;
+}
+
+void tl_erase_only_diagnostic_finish(TlEraseOnlyDiagnosticGate *gate,
+                                     TlEraseOnlyDiagnosticResult *result,
+                                     TlFlashDiagnosticState terminal_state,
+                                     uint32_t code) {
+    if (gate != NULL) { gate->pending = false; gate->consumed = true; }
+    if (result == NULL) return;
+    result->state = terminal_state;
+    result->result = code;
+}
+
+bool tl_erase_only_diagnostic_is_active(TlFlashDiagnosticState state) {
+    return state == TL_FLASH_DIAG_PENDING || state == TL_FLASH_DIAG_EXECUTING;
+}
+#endif
+
 void tl_preflight_diagnostic_gate_init(TlPreflightDiagnosticGate *gate) {
     if (gate != NULL) memset(gate, 0, sizeof(*gate));
 }
