@@ -317,6 +317,52 @@ TlConfigJournalStatus tl_config_journal_save(TlConfigJournal *journal,
     status = scan(journal, &result); diagnostics(journal, &result, status, out); return status;
 }
 
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+TlConfigJournalStatus tl_config_journal_diagnostic_append_sector6(
+    TlConfigJournal *journal,
+    const TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT],
+    TlConfigJournalDiagnostics *out) {
+    TlConfigJournalScan result;
+    TlConfigJournalStatus status;
+    uint16_t slot;
+    uint32_t generation;
+
+    if (journal == NULL || !journal->initialized ||
+        !tl_config_journal_validate_configuration(configuration)) {
+        return TL_CONFIG_JOURNAL_INVALID_CONFIGURATION;
+    }
+    timing_reset(journal);
+    status = scan(journal, &result);
+    if (status != TL_CONFIG_JOURNAL_OK) {
+        diagnostics(journal, &result, status, out);
+        return status;
+    }
+    /* This is deliberately stricter than tl_config_journal_save(): the
+       hardware diagnostic starts from sector 6 and is forbidden to cross to
+       sector 7 or to erase either sector. */
+    if (result.sector != 0U || !configuration_equal(result.latest, configuration) ||
+        result.next_slot[0] >= TL_CONFIG_JOURNAL_RECORD_CAPACITY) {
+        diagnostics(journal, &result, TL_CONFIG_JOURNAL_DIAGNOSTIC_LIMIT, out);
+        return TL_CONFIG_JOURNAL_DIAGNOSTIC_LIMIT;
+    }
+    slot = result.next_slot[0];
+    generation = result.generation + 1U;
+    if (generation == 0U) generation = 1U;
+    if (!program_record(journal, 0U, slot, configuration, generation)) {
+        diagnostics(journal, &result, TL_CONFIG_JOURNAL_VERIFY_ERROR, out);
+        return TL_CONFIG_JOURNAL_VERIFY_ERROR;
+    }
+    status = scan(journal, &result);
+    diagnostics(journal, &result, status, out);
+    if (status != TL_CONFIG_JOURNAL_OK || result.sector != 0U ||
+        result.generation != generation || result.next_slot[0] != (uint16_t)(slot + 1U) ||
+        !configuration_equal(result.latest, configuration)) {
+        return TL_CONFIG_JOURNAL_VERIFY_ERROR;
+    }
+    return TL_CONFIG_JOURNAL_OK;
+}
+#endif
+
 TlConfigJournalStatus tl_config_journal_load_model(TlConfigJournal *journal, TlChannelModel *model,
                                                     TlConfigJournalDiagnostics *out) {
     TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT];

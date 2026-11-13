@@ -148,9 +148,92 @@ static void test_generation_wrap_and_model_restore(void) {
     assert(strcmp((const char *)model.committed[0].name, (const char *)newer[0].name) == 0);
     assert(!model.draft_active);
 }
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+static void test_diagnostic_fill_sector6_without_rollover(void) {
+    FakeFlash f; TlConfigFlash b; TlConfigJournal j, after_reset;
+    TlChannelConfiguration first[10], flash2[10], loaded[10];
+    TlConfigJournalDiagnostics d;
+    uint8_t sector7_before[TL_CONFIG_JOURNAL_SECTOR_SIZE];
+    uint32_t erase_before, program_before;
+    TlConfigJournal *active = &j;
+
+    fake_init(&f); b = backend(&f); assert(tl_config_journal_init(&j, &b));
+    config(first, 40U); config(flash2, 41U);
+    memcpy(flash2[0].name, "FLASH2", 7U);
+    assert(tl_config_journal_save(&j, first, &d) == TL_CONFIG_JOURNAL_OK);
+    assert(tl_config_journal_save(&j, flash2, &d) == TL_CONFIG_JOURNAL_OK);
+    assert(d.active_sector == 0U && d.next_slot == 2U && d.generation == 2U);
+    memcpy(sector7_before, f.bytes[1], sizeof(sector7_before));
+    erase_before = f.erase_calls; program_before = f.program_calls;
+
+    /* An interrupted run is recoverable: a new journal object sees the
+       latest completed append, but does not perform another one itself. */
+    for (uint16_t slot = 2U; slot < 19U; ++slot) {
+        assert(tl_config_journal_diagnostic_append_sector6(active, flash2, &d) ==
+               TL_CONFIG_JOURNAL_OK);
+    }
+    assert(d.next_slot == 19U && d.generation == 19U);
+    assert(tl_config_journal_init(&after_reset, &b));
+    assert(tl_config_journal_load(&after_reset, loaded, &d) == TL_CONFIG_JOURNAL_OK);
+    assert(d.next_slot == 19U && d.generation == 19U);
+    for (uint8_t i = 0U; i < TL_LOGICAL_CHANNEL_COUNT; ++i) {
+        assert(strcmp((const char *)loaded[i].name, (const char *)flash2[i].name) == 0);
+        assert(loaded[i].enabled == flash2[i].enabled && loaded[i].assigned == flash2[i].assigned);
+        assert(memcmp(loaded[i].rom.bytes, flash2[i].rom.bytes, TL_DS18B20_ROM_SIZE) == 0);
+    }
+    active = &after_reset;
+
+    /* 407 append operations populate slots 2..408.  The payload does not
+       change: only the normal CFG1 generation advances. */
+    for (uint16_t slot = 19U; slot < TL_CONFIG_JOURNAL_RECORD_CAPACITY; ++slot) {
+        assert(tl_config_journal_diagnostic_append_sector6(active, flash2, &d) ==
+               TL_CONFIG_JOURNAL_OK);
+        assert(d.active_sector == 0U && d.next_slot == (uint16_t)(slot + 1U));
+        assert(d.generation == (uint32_t)slot + 1U);
+    }
+    assert(d.next_slot == TL_CONFIG_JOURNAL_RECORD_CAPACITY && d.generation == 409U);
+    assert(f.erase_calls == erase_before);
+    assert(memcmp(f.bytes[1], sector7_before, sizeof(sector7_before)) == 0);
+    assert(f.program_calls > program_before);
+    expect_load(active, flash2);
+
+    /* The next diagnostic call is rejected before the production rollover
+       branch, with both sectors unchanged. */
+    assert(tl_config_journal_diagnostic_append_sector6(active, flash2, &d) ==
+           TL_CONFIG_JOURNAL_DIAGNOSTIC_LIMIT);
+    assert(f.erase_calls == erase_before);
+    assert(memcmp(f.bytes[1], sector7_before, sizeof(sector7_before)) == 0);
+
+    /* A new journal object models Reset: it loads the last valid CFG1 and
+       does not restart the diagnostic fill automatically. */
+    assert(tl_config_journal_init(&after_reset, &b));
+    assert(tl_config_journal_load(&after_reset, loaded, &d) == TL_CONFIG_JOURNAL_OK);
+    assert(d.next_slot == TL_CONFIG_JOURNAL_RECORD_CAPACITY && d.generation == 409U);
+    for (uint8_t i = 0U; i < TL_LOGICAL_CHANNEL_COUNT; ++i) {
+        assert(strcmp((const char *)loaded[i].name, (const char *)flash2[i].name) == 0);
+        assert(loaded[i].enabled == flash2[i].enabled && loaded[i].assigned == flash2[i].assigned);
+        assert(memcmp(loaded[i].rom.bytes, flash2[i].rom.bytes, TL_DS18B20_ROM_SIZE) == 0);
+    }
+
+    /* A failed append never erases sector 7 and the previous valid CFG1
+       remains recoverable after reinitialisation. */
+    fake_init(&f); b = backend(&f); assert(tl_config_journal_init(&j, &b));
+    assert(tl_config_journal_save(&j, first, NULL) == TL_CONFIG_JOURNAL_OK);
+    assert(tl_config_journal_save(&j, flash2, NULL) == TL_CONFIG_JOURNAL_OK);
+    f.fail_program_at = f.program_calls + 2U;
+    assert(tl_config_journal_diagnostic_append_sector6(&j, flash2, &d) ==
+           TL_CONFIG_JOURNAL_VERIFY_ERROR);
+    assert(f.erase_calls == 0U);
+    assert(tl_config_journal_init(&after_reset, &b));
+    expect_load(&after_reset, flash2);
+}
+#endif
 int main(void) {
     test_empty_and_first_save(); test_crc_partial_and_previous();
     test_rollover_and_erase_interruption(); test_read_program_erase_errors_and_idempotence();
     test_generation_wrap_and_model_restore();
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+    test_diagnostic_fill_sector6_without_rollover();
+#endif
     puts("PASS config journal"); return 0;
 }

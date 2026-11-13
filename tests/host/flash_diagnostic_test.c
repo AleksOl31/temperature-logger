@@ -33,6 +33,13 @@ static TlEraseOnlyDiagnosticMailbox valid_erase_only(uint16_t request_id) {
     mailbox.request_id = request_id;
     return mailbox;
 }
+static TlConfigFillDiagnosticMailbox valid_config_fill(uint16_t request_id) {
+    TlConfigFillDiagnosticMailbox mailbox = {0};
+    mailbox.arm_magic = TL_FILL_DIAG_ARM_MAGIC;
+    mailbox.confirm_magic = TL_FILL_DIAG_CONFIRM_MAGIC;
+    mailbox.request_id = request_id;
+    return mailbox;
+}
 #endif
 
 int main(void) {
@@ -203,6 +210,32 @@ int main(void) {
         /* Duplicate delivery, including the same ID after success, is inert. */
         assert(!tl_erase_only_diagnostic_start_pending(&erase_gate, &erase, true, &erase_result));
         assert(erase_result.state == TL_FLASH_DIAG_REJECTED);
+    }
+    {
+        TlConfigFillDiagnosticGate fill_gate;
+        TlConfigFillDiagnosticResult fill_result = {0};
+        TlConfigFillDiagnosticMailbox fill = valid_config_fill(901U);
+        tl_config_fill_diagnostic_gate_init(&fill_gate);
+        assert(!tl_config_fill_diagnostic_start(&fill_gate, &fill, false, &fill_result));
+        assert(fill_result.state == TL_FLASH_DIAG_REJECTED && !fill_gate.consumed);
+        assert(tl_config_fill_diagnostic_start(&fill_gate, &fill, true, &fill_result));
+        assert(fill_result.state == TL_FLASH_DIAG_PENDING && fill_gate.pending && fill_gate.consumed);
+        assert(tl_config_fill_diagnostic_matches(&fill_gate, &fill, 901U));
+        fill.confirm_magic = 0U;
+        assert(!tl_config_fill_diagnostic_matches(&fill_gate, &fill, 901U));
+        fill = valid_config_fill(901U);
+        tl_config_fill_diagnostic_finish(&fill_gate, &fill_result,
+                                         TL_FLASH_DIAG_CANCELLED, TL_FLASH_DIAG_RESULT_NONE);
+        assert(fill_result.state == TL_FLASH_DIAG_CANCELLED && !fill_gate.pending);
+        assert(!tl_config_fill_diagnostic_start(&fill_gate, &fill, true, &fill_result));
+        /* Reset creates a fresh diagnostic session; IDs remain unique within
+           each running session and no fill is resumed automatically. */
+        tl_config_fill_diagnostic_gate_init(&fill_gate);
+        fill = valid_config_fill(902U);
+        assert(tl_config_fill_diagnostic_start(&fill_gate, &fill, true, &fill_result));
+        tl_config_fill_diagnostic_finish(&fill_gate, &fill_result,
+                                         TL_FLASH_DIAG_SUCCESS, TL_FLASH_DIAG_RESULT_NONE);
+        assert(fill_result.state == TL_FLASH_DIAG_SUCCESS && !fill_gate.pending);
     }
 #endif
     return 0;

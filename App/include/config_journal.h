@@ -28,7 +28,9 @@ typedef enum {
     TL_CONFIG_JOURNAL_INVALID_ARGUMENT,
     TL_CONFIG_JOURNAL_IO_ERROR,
     TL_CONFIG_JOURNAL_VERIFY_ERROR,
-    TL_CONFIG_JOURNAL_INVALID_CONFIGURATION
+    TL_CONFIG_JOURNAL_INVALID_CONFIGURATION,
+    /* Diagnostic-only append reached its explicit no-rollover boundary. */
+    TL_CONFIG_JOURNAL_DIAGNOSTIC_LIMIT
 } TlConfigJournalStatus;
 
 typedef struct {
@@ -87,6 +89,14 @@ TlConfigJournalStatus tl_config_journal_load(TlConfigJournal *journal,
 TlConfigJournalStatus tl_config_journal_save(TlConfigJournal *journal,
                                               const TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT],
                                               TlConfigJournalDiagnostics *diagnostics);
+#if TL_ENABLE_FLASH_DIAGNOSTICS
+/* Append an unchanged, already-valid payload only to a free slot of physical
+ * sector 6.  It never erases a sector and never invokes the rollover branch. */
+TlConfigJournalStatus tl_config_journal_diagnostic_append_sector6(
+    TlConfigJournal *journal,
+    const TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT],
+    TlConfigJournalDiagnostics *diagnostics);
+#endif
 TlConfigJournalStatus tl_config_journal_load_model(TlConfigJournal *journal,
                                                     TlChannelModel *model,
                                                     TlConfigJournalDiagnostics *diagnostics);

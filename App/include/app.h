@@ -14,6 +14,8 @@ extern volatile TlFlashDiagnosticResult tl_diag_flash_result;
 extern volatile TlNormalCommitTiming tl_diag_normal_commit_timing;
 extern volatile TlEraseOnlyDiagnosticMailbox tl_diag_erase_only_mailbox;
 extern volatile TlEraseOnlyDiagnosticResult tl_diag_erase_only_result;
+extern volatile TlConfigFillDiagnosticMailbox tl_diag_config_fill_mailbox;
+extern volatile TlConfigFillDiagnosticResult tl_diag_config_fill_result;
 #endif
 extern volatile TlFlashDiagnosticPrepareSnapshot tl_diag_persist_prepare;
 #if TL_ENABLE_FLASH_DIAGNOSTICS

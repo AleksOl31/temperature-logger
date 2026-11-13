@@ -26,7 +26,10 @@ enum {
 enum {
     TL_ERASE_ONLY_DIAG_ARM_MAGIC = 0x45523741U,     /* ER7A */
     TL_ERASE_ONLY_DIAG_CONFIRM_MAGIC = 0x7B51C2E4U,
-    TL_ERASE_ONLY_DIAG_CANCEL_MAGIC = 0x45523743U   /* ER7C */
+    TL_ERASE_ONLY_DIAG_CANCEL_MAGIC = 0x45523743U,  /* ER7C */
+    TL_FILL_DIAG_ARM_MAGIC = 0x46494C4CU,           /* FILL */
+    TL_FILL_DIAG_CONFIRM_MAGIC = 0x1D72B64EU,
+    TL_FILL_DIAG_CANCEL_MAGIC = 0x46434E4CU         /* FCNL */
 };
 #endif
 
@@ -94,6 +97,32 @@ typedef struct {
     bool pvd_configured;
     bool pvdo_active;
 } TlEraseOnlyDiagnosticResult;
+
+/* No count, address, sector or payload can be supplied by this mailbox.  The
+ * application snapshots its already-restored committed configuration and can
+ * append it only to the free tail of physical sector 6. */
+typedef struct {
+    uint32_t arm_magic;
+    uint32_t confirm_magic;
+    uint32_t cancel_magic;
+    uint16_t request_id;
+} TlConfigFillDiagnosticMailbox;
+
+typedef struct {
+    TlFlashDiagnosticState state;
+    uint32_t result;
+    uint16_t request_id;
+    uint16_t initial_slot;
+    uint16_t current_slot;
+    uint16_t target_slot;
+    uint16_t completed_writes;
+    uint32_t last_generation;
+    uint32_t last_error;
+    uint32_t elapsed_us;
+    bool flash_locked_after;
+    bool pvd_configured;
+    bool pvdo_active;
+} TlConfigFillDiagnosticResult;
 #endif
 
 /* Observational timing for a normal Nextion-originated COMMIT.  All values
@@ -191,6 +220,13 @@ typedef struct {
     bool seen_request;
     uint16_t last_request_id;
 } TlEraseOnlyDiagnosticGate;
+
+typedef struct {
+    bool consumed;
+    bool pending;
+    bool seen_request;
+    uint16_t last_request_id;
+} TlConfigFillDiagnosticGate;
 #endif
 
 typedef struct {
@@ -248,6 +284,20 @@ void tl_erase_only_diagnostic_finish(TlEraseOnlyDiagnosticGate *gate,
                                      TlFlashDiagnosticState terminal_state,
                                      uint32_t code);
 bool tl_erase_only_diagnostic_is_active(TlFlashDiagnosticState state);
+
+void tl_config_fill_diagnostic_gate_init(TlConfigFillDiagnosticGate *gate);
+bool tl_config_fill_diagnostic_start(TlConfigFillDiagnosticGate *gate,
+                                     const TlConfigFillDiagnosticMailbox *mailbox,
+                                     bool feature_enabled,
+                                     TlConfigFillDiagnosticResult *result);
+bool tl_config_fill_diagnostic_matches(const TlConfigFillDiagnosticGate *gate,
+                                       const TlConfigFillDiagnosticMailbox *mailbox,
+                                       uint16_t request_id);
+void tl_config_fill_diagnostic_finish(TlConfigFillDiagnosticGate *gate,
+                                      TlConfigFillDiagnosticResult *result,
+                                      TlFlashDiagnosticState terminal_state,
+                                      uint32_t code);
+bool tl_config_fill_diagnostic_is_active(TlFlashDiagnosticState state);
 #endif
 
 void tl_preflight_diagnostic_gate_init(TlPreflightDiagnosticGate *gate);
