@@ -61,6 +61,9 @@ bool tl_nextion_stm32_can_persist(void);
 /* Stop producing periodic traffic and drain/cancel existing work before Flash. */
 void tl_nextion_stm32_prepare_persistence(void);
 void tl_nextion_stm32_resume_after_persistence(uint32_t now_ms);
+/* Emits the four-field application result after a deferred COMMIT has reached
+ * a terminal state.  A pending COMMIT deliberately has no earlier success. */
+bool tl_nextion_stm32_publish_binding_reply(const TlBindingReply *reply);
 void tl_nextion_stm32_get_persistence_snapshot(TlNextionPersistenceSnapshot *snapshot,
                                                uint32_t now_ms);
 

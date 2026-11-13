@@ -36,6 +36,12 @@ TlBindingReply tl_channel_service_handle(TlChannelService *service, const TlNext
     TlChannelResult result;
     if (service == NULL || service->model == NULL || event == NULL ||
         event->kind != TL_NEXTION_EVENT_BINDING || event->request_id == 0U) return reply;
+    if (service->commit_pending) {
+        if (event->request_id == service->pending_request_id &&
+            fingerprint(event) == service->pending_fingerprint) return service->last;
+        reply.code = TL_BIND_REPLY_CONFLICT;
+        return reply;
+    }
     if (service->have_last && service->last.request_id == event->request_id) {
         if (service->last_fingerprint == fingerprint(event)) return service->last;
         reply.code = TL_BIND_REPLY_CONFLICT;
@@ -47,9 +53,19 @@ TlBindingReply tl_channel_service_handle(TlChannelService *service, const TlNext
         result = service->model->draft_active ?
             tl_channel_validate_configuration(service->model->draft) : TL_CHANNEL_RESULT_DRAFT_INACTIVE;
         if (result != TL_CHANNEL_RESULT_OK) { reply.code = map_result(result); break; }
-        if (service->persistence.save != NULL &&
-            !service->persistence.save(service->persistence.context, service->model->draft)) {
-            reply.code = TL_BIND_REPLY_STORAGE; break;
+        if (service->persistence.save != NULL) {
+            TlChannelPersistStatus persist = service->persistence.save(service->persistence.context,
+                                                                         service->model->draft);
+            if (persist == TL_CHANNEL_PERSIST_PENDING) {
+                reply.code = TL_BIND_REPLY_PENDING;
+                service->commit_pending = true;
+                service->pending_request_id = event->request_id;
+                service->pending_fingerprint = fingerprint(event);
+                break;
+            }
+            if (persist != TL_CHANNEL_PERSIST_SAVED) {
+                reply.code = TL_BIND_REPLY_STORAGE; break;
+            }
         }
         result = tl_channel_apply_draft(service->model); reply.code = map_result(result);
         if (result == TL_CHANNEL_RESULT_OK) { reply.code = TL_BIND_REPLY_COMMITTED; reply.committed_changed = true; }
@@ -63,4 +79,40 @@ TlBindingReply tl_channel_service_handle(TlChannelService *service, const TlNext
     default: break;
     }
     service->last = reply; service->last_fingerprint = fingerprint(event); service->have_last = true; return reply;
+}
+
+bool tl_channel_service_commit_pending(const TlChannelService *service) {
+    return service != NULL && service->commit_pending;
+}
+
+static TlBindingReply tl_channel_service_complete_pending(TlChannelService *service,
+                                                          bool persist_ok) {
+    TlBindingReply reply = { 0U, TL_BIND_REPLY_STORAGE, false };
+    TlChannelResult result;
+    if (service == NULL || !service->commit_pending || service->model == NULL) return reply;
+    reply.request_id = service->pending_request_id;
+    service->commit_pending = false;
+    if (persist_ok && service->persistence.save != NULL &&
+        service->persistence.save(service->persistence.context, service->model->draft) ==
+            TL_CHANNEL_PERSIST_SAVED) {
+        result = tl_channel_apply_draft(service->model);
+        if (result == TL_CHANNEL_RESULT_OK) {
+            reply.code = TL_BIND_REPLY_COMMITTED;
+            reply.committed_changed = true;
+        } else {
+            reply.code = map_result(result);
+        }
+    }
+    service->last = reply;
+    service->last_fingerprint = service->pending_fingerprint;
+    service->have_last = true;
+    return reply;
+}
+
+TlBindingReply tl_channel_service_finish_commit(TlChannelService *service) {
+    return tl_channel_service_complete_pending(service, true);
+}
+
+TlBindingReply tl_channel_service_fail_commit(TlChannelService *service) {
+    return tl_channel_service_complete_pending(service, false);
 }

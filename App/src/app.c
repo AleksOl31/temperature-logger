@@ -46,6 +46,10 @@ static TlConfigJournalDiagnostics config_journal_diagnostics;
 static uint32_t config_save_deferred_cycles;
 static TlFlashDiagnosticGate flash_diagnostic_gate;
 static bool flash_diagnostic_commit_armed;
+static bool normal_commit_armed;
+static uint32_t normal_commit_pending_started_ms;
+static bool normal_commit_reply_pending;
+static TlBindingReply normal_commit_reply;
 #if TL_ENABLE_FLASH_DIAGNOSTICS
 static uint32_t flash_diagnostic_pending_started_ms;
 static bool flash_diagnostic_last_ds_paused;
@@ -59,22 +63,29 @@ enum {
     TL_FLASH_PREFLIGHT_ACK_QUARANTINE_MS = 500U
 };
 
-static bool tl_app_persist_configuration(void *context,
+static TlChannelPersistStatus tl_app_persist_configuration(void *context,
     const TlChannelConfiguration configuration[TL_LOGICAL_CHANNEL_COUNT]) {
     TlConfigJournalStatus status;
     (void)context;
     /* This callback runs only from tl_app_poll(), never from USART1 IRQ.
        The controlled pause prevents a new Convert T.  Authorization stays
        default-deny until the separately approved hardware procedure. */
-    if (!flash_diagnostic_commit_armed ||
+    if (!flash_diagnostic_commit_armed && !normal_commit_armed) {
+        /* The normal service records the valid COMMIT as pending first.  The
+           main loop, rather than USART1 event handling, will later arm this
+           callback after both peripherals have reached a safe state. */
+        return TL_CHANNEL_PERSIST_PENDING;
+    }
+    if (
         !tl_ds18b20_is_persistence_paused(&ds18b20_service) ||
         !tl_nextion_stm32_can_persist()) {
         ++config_save_deferred_cycles;
-        return false;
+        return TL_CHANNEL_PERSIST_FAILED;
     }
     if (!tl_flash_stm32_authorize_writes(&config_flash, true)) {
         tl_ds18b20_resume_after_persistence(&ds18b20_service, HAL_GetTick());
-        return false;
+        tl_nextion_stm32_resume_after_persistence(HAL_GetTick());
+        return TL_CHANNEL_PERSIST_FAILED;
     }
     {
         uint32_t started_us = tl_microseconds_now();
@@ -92,7 +103,45 @@ static bool tl_app_persist_configuration(void *context,
     tl_flash_stm32_revoke_writes(&config_flash);
     tl_ds18b20_resume_after_persistence(&ds18b20_service, HAL_GetTick());
     tl_nextion_stm32_resume_after_persistence(HAL_GetTick());
-    return status == TL_CONFIG_JOURNAL_OK;
+    return status == TL_CONFIG_JOURNAL_OK ? TL_CHANNEL_PERSIST_SAVED :
+                                           TL_CHANNEL_PERSIST_FAILED;
+}
+
+static void tl_app_process_normal_commit(void) {
+    TlBindingReply reply;
+    uint32_t now_ms;
+    /* A terminal result is kept until it has entered the ordinary binding
+       reply queue.  This prevents a verified save from becoming invisible if
+       an unrelated reply was still being transmitted when USART1 resumed. */
+    if (normal_commit_reply_pending) {
+        if (tl_nextion_stm32_publish_binding_reply(&normal_commit_reply)) {
+            normal_commit_reply_pending = false;
+        }
+        return;
+    }
+    if (!tl_channel_service_commit_pending(&channel_service)) return;
+    now_ms = HAL_GetTick();
+    if (normal_commit_pending_started_ms == 0U) normal_commit_pending_started_ms = now_ms;
+    tl_ds18b20_request_persistence_pause(&ds18b20_service);
+    tl_nextion_stm32_prepare_persistence();
+    if ((uint32_t)(now_ms - normal_commit_pending_started_ms) >=
+        TL_FLASH_DIAG_PREPARE_TIMEOUT_MS) {
+        tl_ds18b20_resume_after_persistence(&ds18b20_service, now_ms);
+        tl_nextion_stm32_resume_after_persistence(now_ms);
+        reply = tl_channel_service_fail_commit(&channel_service);
+        normal_commit_pending_started_ms = 0U;
+        normal_commit_reply = reply;
+        normal_commit_reply_pending = true;
+        return;
+    }
+    if (!tl_ds18b20_is_persistence_paused(&ds18b20_service) ||
+        !tl_nextion_stm32_can_persist()) return;
+    normal_commit_armed = true;
+    reply = tl_channel_service_finish_commit(&channel_service);
+    normal_commit_armed = false;
+    normal_commit_pending_started_ms = 0U;
+    normal_commit_reply = reply;
+    normal_commit_reply_pending = true;
 }
 
 #if TL_ENABLE_FLASH_DIAGNOSTICS
@@ -469,6 +518,10 @@ void tl_app_init(void) {
     }
     tl_channel_service_init(&channel_service, &channel_model);
     tl_flash_diagnostic_gate_init(&flash_diagnostic_gate);
+    normal_commit_armed = false;
+    normal_commit_pending_started_ms = 0U;
+    normal_commit_reply_pending = false;
+    memset(&normal_commit_reply, 0, sizeof(normal_commit_reply));
 #if TL_ENABLE_FLASH_DIAGNOSTICS
     tl_preflight_diagnostic_gate_init(&preflight_diagnostic_gate);
     preflight_conflict_blocks_flash = false;
@@ -496,6 +549,7 @@ void tl_app_poll(void) {
     tl_app_process_diagnostic_requests(&ds18b20_service);
     tl_poll_indicator_poll(&poll_indicator, HAL_GetTick());
     tl_nextion_stm32_poll(&ds18b20_service, HAL_GetTick());
+    tl_app_process_normal_commit();
 #endif
 }
 

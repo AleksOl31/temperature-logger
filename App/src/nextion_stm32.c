@@ -172,6 +172,10 @@ static void tl_nextion_event(const TlNextionEvent *event, void *context) {
     }
     if (event->kind == TL_NEXTION_EVENT_BINDING && binding_service != NULL) {
         binding_reply = tl_channel_service_handle(binding_service, event);
+        /* COMMIT has entered the application's persistence preparation.  It
+           must not enqueue an early reply, otherwise that reply itself would
+           keep USART1 non-quiescent. */
+        if (binding_reply.code == TL_BIND_REPLY_PENDING) return;
         binding_reply_step = 0U;
         binding_reply_pending = true;
         return;
@@ -458,6 +462,15 @@ void tl_nextion_stm32_resume_after_persistence(uint32_t now_ms) {
         refresh_requested = true;
         next_update_ms = now_ms;
     }
+}
+
+bool tl_nextion_stm32_publish_binding_reply(const TlBindingReply *reply) {
+    if (reply == NULL || binding_reply_pending) return false;
+    binding_reply = *reply;
+    binding_reply_step = 0U;
+    binding_reply_waiting_ack = false;
+    binding_reply_pending = true;
+    return true;
 }
 
 void tl_nextion_stm32_get_persistence_snapshot(TlNextionPersistenceSnapshot *snapshot,
