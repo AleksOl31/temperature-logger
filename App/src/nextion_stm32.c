@@ -3,6 +3,7 @@
 #include "nextion_display.h"
 #include "nextion_protocol.h"
 #include "nextion_snapshot_transfer.h"
+#include "microsecond_time.h"
 #include "usart.h"
 
 #include <stdio.h>
@@ -23,6 +24,12 @@ static uint8_t accepted_count = 10U;
 static uint8_t current_page;
 static uint32_t next_update_ms;
 static uint32_t tx_ack_deadline_ms;
+static uint32_t tx_sequence;
+static uint32_t current_tx_sequence;
+static uint32_t current_tx_started_us;
+static uint32_t current_tx_completed_us;
+static uint32_t current_tx_ack_deadline_us;
+static uint8_t current_tx_kind;
 static TlChannelService *binding_service;
 static TlChannelModel *channel_model;
 static TlBindingReply binding_reply;
@@ -44,6 +51,8 @@ static uint32_t persistence_periodic_dropped_baseline;
 static uint32_t persistence_snapshot_dropped_baseline;
 static uint32_t persistence_ack_cancelled_baseline;
 static uint32_t persistence_mandatory_blocked_baseline;
+static uint32_t protocol_errors_observed;
+static uint32_t uart_irq_active_sequence;
 
 static bool tl_nextion_time_reached(uint32_t now_ms, uint32_t deadline_ms) {
     return (int32_t)(now_ms - deadline_ms) >= 0;
@@ -53,11 +62,41 @@ static bool tl_nextion_transport_paused(void) {
     return persistence_state != TL_NEXTION_PERSISTENCE_NORMAL;
 }
 
-static void tl_nextion_abort_snapshot(void) {
+static TlNextionAckCaptureInput tl_nextion_ack_capture_input(uint32_t timestamp_us,
+                                                              uint8_t byte, uint8_t detail) {
+    TlNextionAckCaptureInput input = {0};
+    input.timestamp_us = timestamp_us;
+    input.tx_sequence = current_tx_sequence;
+    input.tx_started_us = current_tx_started_us;
+    input.tx_completed_us = current_tx_completed_us;
+    input.ack_deadline_us = current_tx_ack_deadline_us;
+    input.uart_error_code = huart1.ErrorCode;
+    input.parser_frame_length = protocol.frame_length;
+    input.parser_ff_count = protocol.ff_count;
+    input.tx_kind = current_tx_kind;
+    input.tx_count = protocol.tx_count;
+    input.byte = byte;
+    input.detail = detail;
+    if (protocol.tx_waiting_ack) input.flags |= TL_NEXTION_ACK_CAPTURE_TX_WAITING;
+    if (tx_busy) input.flags |= TL_NEXTION_ACK_CAPTURE_TX_BUSY;
+    if (rx_armed) input.flags |= TL_NEXTION_ACK_CAPTURE_RX_ARMED;
+    return input;
+}
+
+static void tl_nextion_capture(TlNextionAckCaptureEventKind kind,
+                               uint32_t timestamp_us, uint8_t byte, uint8_t detail) {
+    TlNextionAckCaptureInput input = tl_nextion_ack_capture_input(timestamp_us, byte, detail);
+    tl_nextion_ack_capture_record(&tl_nextion_diagnostics, kind, &input);
+}
+
+static void tl_nextion_abort_snapshot(TlNextionSnapshotAbortReason reason) {
     if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) || snapshot_start_pending) {
+        uint8_t state = (uint8_t)snapshot_transfer.state;
+        uint16_t step = snapshot_transfer.step;
         tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
         snapshot_start_pending = false;
-        ++tl_nextion_diagnostics.snapshot_aborted;
+        tl_nextion_diagnostics_snapshot_abort(&tl_nextion_diagnostics,
+                                              reason, state, step, tl_microseconds_now());
     }
 }
 
@@ -81,7 +120,7 @@ static void tl_nextion_service_persistence(uint32_t now_ms) {
     }
     /* A configuration snapshot is disposable as a whole: without its final
        marker the HMI rejects it and retries. */
-    tl_nextion_abort_snapshot();
+    tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_FLASH_PREPARE);
     periodic_discarded = tl_nextion_discard_queued_tx(
         &protocol, TL_NEXTION_TX_CLASS_MASK(TL_NEXTION_TX_CLASS_PERIODIC));
     snapshot_discarded = tl_nextion_discard_queued_tx(
@@ -122,6 +161,10 @@ static void tl_nextion_arm_rx(void) {
         rx_armed = true;
     } else if (result != HAL_BUSY) {
         ++tl_nextion_diagnostics.uart_errors;
+        tl_nextion_diagnostics_hal_rx_start_error(&tl_nextion_diagnostics,
+                                                  (uint8_t)result, tl_microseconds_now());
+        tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_HAL_RX_RESTART_FAILURE,
+                           tl_microseconds_now(), 0U, (uint8_t)result);
     }
 }
 
@@ -136,8 +179,7 @@ static void tl_nextion_request_snapshot(uint16_t request_id) {
     if (tl_nextion_snapshot_transfer_active(&snapshot_transfer)) {
         /* A newly requested generation wins.  The current instruction is
            allowed to finish, but its completion marker is never emitted. */
-        tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
-        ++tl_nextion_diagnostics.snapshot_aborted;
+        tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_NEW_REQUEST);
     }
     snapshot_request_id = request_id;
     snapshot_start_pending = true;
@@ -160,10 +202,31 @@ static void tl_nextion_event(const TlNextionEvent *event, void *context) {
             if (binding_reply_step == 4U) binding_reply_pending = false;
         }
         ++tl_nextion_diagnostics.link_recoveries;
+        tl_nextion_diagnostics_ack_received(&tl_nextion_diagnostics);
+        tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_ACK_RECEIVED,
+                           tl_microseconds_now(), 0x01U, 0U);
         return;
     }
     if (event->kind == TL_NEXTION_EVENT_ERROR) {
         ++tl_nextion_diagnostics.invalid_frames;
+        return;
+    }
+    if (event->kind == TL_NEXTION_EVENT_COMMAND_ERROR) {
+        bool matched = !tl_nextion_ack_quarantined(&protocol) &&
+                       protocol.tx_waiting_ack && protocol.tx_count != 0U;
+        uint8_t tx_class = current_tx_kind;
+        tl_nextion_diagnostics_remote_command_error(&tl_nextion_diagnostics, matched,
+                                                    event->value, tx_class,
+                                                    tl_microseconds_now());
+        if (!matched) return;
+        tl_nextion_drop_current_tx(&protocol);
+        if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) &&
+            snapshot_transfer.waiting_ack) {
+            tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_REMOTE_COMMAND_ERROR);
+        } else if (binding_reply_pending && binding_reply_waiting_ack) {
+            binding_reply_pending = false;
+            binding_reply_waiting_ack = false;
+        }
         return;
     }
     if (tl_nextion_is_snapshot_request(event)) {
@@ -186,12 +249,17 @@ static void tl_nextion_event(const TlNextionEvent *event, void *context) {
             ++tl_nextion_diagnostics.link_resets;
             tl_nextion_cancel_tx(&protocol);
             tx_busy = false;
-            tl_nextion_abort_snapshot();
+            tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_INTERNAL);
         }
         if (event->kind == TL_NEXTION_EVENT_PAGE) {
             current_page = event->value;
         }
         refresh_requested = true;
+        return;
+    }
+    if (event->kind == TL_NEXTION_EVENT_TEXT_DATA ||
+        event->kind == TL_NEXTION_EVENT_NUMBER_DATA ||
+        event->kind == TL_NEXTION_EVENT_SERIAL_BUFFER_OVERFLOW) {
         return;
     }
     ++tl_nextion_diagnostics.received_commands;
@@ -261,8 +329,7 @@ static void tl_nextion_pump_channel_snapshot(TlDs18b20Service *service, uint32_t
         snapshot_transfer.waiting_ack || protocol.tx_count != 0U || tx_busy) return;
     if (!tl_nextion_snapshot_transfer_next(&snapshot_transfer, command) ||
         !tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_SNAPSHOT)) {
-        tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
-        ++tl_nextion_diagnostics.snapshot_aborted;
+        tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_QUEUE_ERROR);
     }
 }
 
@@ -307,19 +374,31 @@ static void tl_nextion_start_tx(uint32_t now_ms) {
     }
     result = HAL_UART_Transmit_IT(&huart1, (uint8_t *)command->data, command->length);
     if (result == HAL_OK) {
+        uint32_t timestamp_us = tl_microseconds_now();
         tx_busy = true;
         tl_nextion_mark_tx_started(&protocol);
         tx_ack_deadline_ms = now_ms + TL_NEXTION_ACK_TIMEOUT_MS;
+        ++tx_sequence;
+        if (tx_sequence == 0U) ++tx_sequence;
+        current_tx_sequence = tx_sequence;
+        current_tx_kind = command->kind;
+        current_tx_started_us = timestamp_us;
+        current_tx_completed_us = 0U;
+        current_tx_ack_deadline_us = timestamp_us +
+                                     (TL_NEXTION_ACK_TIMEOUT_MS * 1000U);
         ++tl_nextion_diagnostics.tx_commands;
+        tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_TX_STARTED, timestamp_us, 0U,
+                           command->kind);
     } else if (result == HAL_BUSY) {
         ++tl_nextion_diagnostics.tx_retries;
     } else {
         ++tl_nextion_diagnostics.tx_errors;
+        tl_nextion_diagnostics_hal_tx_start_error(&tl_nextion_diagnostics,
+                                                  (uint8_t)result, tl_microseconds_now());
         tl_nextion_drop_current_tx(&protocol);
         if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) &&
             snapshot_transfer.waiting_ack) {
-            tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
-            ++tl_nextion_diagnostics.snapshot_aborted;
+            tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_QUEUE_ERROR);
         } else if (binding_reply_pending && binding_reply_waiting_ack) {
             binding_reply_pending = false;
             binding_reply_waiting_ack = false;
@@ -331,7 +410,7 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
                            TlChannelModel *channels,
                            uint32_t now_ms) {
     (void)service;
-    memset((void *)&tl_nextion_diagnostics, 0, sizeof(tl_nextion_diagnostics));
+    tl_nextion_diagnostics_reset(&tl_nextion_diagnostics);
     tl_nextion_init(&protocol, tl_nextion_event, NULL);
     rx_armed = false;
     tx_busy = false;
@@ -359,6 +438,15 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
     persistence_snapshot_dropped_baseline = 0U;
     persistence_ack_cancelled_baseline = 0U;
     persistence_mandatory_blocked_baseline = 0U;
+    protocol_errors_observed = 0U;
+    uart_irq_active_sequence = 0U;
+    tx_sequence = 0U;
+    current_tx_sequence = 0U;
+    current_tx_started_us = 0U;
+    current_tx_completed_us = 0U;
+    current_tx_ack_deadline_us = 0U;
+    current_tx_kind = TL_NEXTION_TX_CLASS_OTHER;
+    tl_nextion_diagnostics.ack_capture_state = TL_NEXTION_ACK_CAPTURE_ARMED;
     tl_nextion_arm_rx();
 }
 
@@ -366,14 +454,25 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
     tl_nextion_poll(&protocol);
     tl_nextion_diagnostics.rx_overflows = protocol.rx_overflows;
     tl_nextion_diagnostics.invalid_frames = protocol.protocol_errors;
+    if (protocol.protocol_errors != protocol_errors_observed) {
+        tl_nextion_diagnostics_event(&tl_nextion_diagnostics,
+                                     TL_NEXTION_DIAGNOSTIC_EVENT_INVALID_FRAME,
+                                     tl_microseconds_now(), 0U, 0U);
+        tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_INVALID_FRAME,
+                           tl_microseconds_now(), 0U, 0U);
+        protocol_errors_observed = protocol.protocol_errors;
+    }
     tl_nextion_arm_rx();
     tl_nextion_service_persistence(now_ms);
     if (protocol.tx_waiting_ack && !tx_busy && tl_nextion_time_reached(now_ms, tx_ack_deadline_ms)) {
+        tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_ACK_TIMEOUT,
+                           tl_microseconds_now(), 0U, 0U);
         tl_nextion_drop_current_tx(&protocol);
         ++tl_nextion_diagnostics.tx_errors;
+        tl_nextion_diagnostics_ack_timeout(&tl_nextion_diagnostics,
+                                           tl_microseconds_now());
         if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) && snapshot_transfer.waiting_ack) {
-            tl_nextion_snapshot_transfer_abort(&snapshot_transfer);
-            ++tl_nextion_diagnostics.snapshot_aborted;
+            tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_ACK_TIMEOUT);
         } else if (binding_reply_pending && binding_reply_waiting_ack) {
             binding_reply_pending = false;
             binding_reply_waiting_ack = false;
@@ -409,22 +508,65 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
 }
 
 void tl_nextion_stm32_rx_complete(void) {
+    uint32_t timestamp_us = tl_microseconds_now();
     rx_armed = false;
+    tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_RX_BYTE, timestamp_us, rx_byte, 0U);
     tl_nextion_rx_isr(&protocol, rx_byte);
     tl_nextion_arm_rx();
 }
 
 void tl_nextion_stm32_tx_complete(void) {
+    current_tx_completed_us = tl_microseconds_now();
     tx_busy = false;
+    tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_TX_COMPLETED,
+                       current_tx_completed_us, 0U, 0U);
     persistence_tx_last_complete_ms = HAL_GetTick();
 }
 
-void tl_nextion_stm32_uart_error(void) {
+void tl_nextion_stm32_uart_irq_entry(uint32_t sr, uint32_t cr1, uint32_t cr3) {
+    uart_irq_active_sequence = tl_nextion_diagnostics_uart_irq_entry(
+        &tl_nextion_diagnostics, sr, cr1, cr3, huart1.ErrorCode,
+        (uint32_t)huart1.RxState, (uint32_t)huart1.gState, tl_microseconds_now());
+}
+
+void tl_nextion_stm32_uart_irq_exit(void) {
+    uart_irq_active_sequence = 0U;
+}
+
+void tl_nextion_stm32_uart_error_context(uint32_t error_code,
+                                          uint32_t rx_state, uint32_t g_state) {
+    uint32_t mask = 0U;
     rx_armed = false;
-    tx_busy = false;
     ++tl_nextion_diagnostics.uart_errors;
-    (void)HAL_UART_AbortReceive_IT(&huart1);
+    if ((error_code & HAL_UART_ERROR_PE) != 0U) mask |= TL_NEXTION_UART_ERROR_PE;
+    if ((error_code & HAL_UART_ERROR_FE) != 0U) mask |= TL_NEXTION_UART_ERROR_FE;
+    if ((error_code & HAL_UART_ERROR_NE) != 0U) mask |= TL_NEXTION_UART_ERROR_NE;
+    if ((error_code & HAL_UART_ERROR_ORE) != 0U) mask |= TL_NEXTION_UART_ERROR_ORE;
+    tl_nextion_diagnostics_uart_error_callback(&tl_nextion_diagnostics,
+                                               error_code, mask, rx_state, g_state,
+                                               uart_irq_active_sequence,
+                                               tl_microseconds_now());
+    tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_HAL_UART_ERROR,
+                       tl_microseconds_now(), 0U, (uint8_t)mask);
+    if ((error_code & HAL_UART_ERROR_ORE) != 0U) {
+        /* On STM32F4 an ORE flag is cleared by reading SR followed by DR.
+         * HAL has already ended interrupt RX for this blocking error.  Clear
+         * the peripheral before enabling RXNEIE/EIE again, otherwise a stale
+         * ORE may immediately re-pend USART1_IRQn. */
+        __HAL_UART_CLEAR_OREFLAG(&huart1);
+    } else {
+        /* FE/NE/PE are non-blocking in the F4 HAL.  Preserve the previous
+         * explicit receive restart behaviour for that separate error path. */
+        (void)HAL_UART_AbortReceive_IT(&huart1);
+    }
+    /* A receive-side error does not prove that an in-flight TX reached TC.
+     * HAL_UART_TxCpltCallback remains the sole owner of tx_busy. */
     tl_nextion_arm_rx();
+}
+
+void tl_nextion_stm32_uart_error(void) {
+    tl_nextion_stm32_uart_error_context(huart1.ErrorCode, (uint32_t)huart1.RxState,
+                                        (uint32_t)huart1.gState);
 }
 
 bool tl_nextion_stm32_can_persist(void) {
@@ -448,7 +590,7 @@ void tl_nextion_stm32_prepare_persistence(void) {
        deliberately aborted so the HMI retries instead of receiving a lie. */
     refresh_active = false;
     refresh_requested = false;
-    tl_nextion_abort_snapshot();
+    tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_FLASH_PREPARE);
 }
 
 void tl_nextion_stm32_resume_after_persistence(uint32_t now_ms) {

@@ -40,6 +40,14 @@ typedef enum {
     TL_NEXTION_EVENT_READY,
     TL_NEXTION_EVENT_PAGE,
     TL_NEXTION_EVENT_ACK,
+    /* A documented one-byte bkcmd=3 negative command result.  value holds
+       the unmodified Nextion result code. */
+    TL_NEXTION_EVENT_COMMAND_ERROR,
+    /* These are valid asynchronous binary frames.  They never acknowledge a
+       command in the TX queue. */
+    TL_NEXTION_EVENT_TEXT_DATA,
+    TL_NEXTION_EVENT_NUMBER_DATA,
+    TL_NEXTION_EVENT_SERIAL_BUFFER_OVERFLOW,
     TL_NEXTION_EVENT_ERROR
 } TlNextionEventKind;
 

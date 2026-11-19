@@ -208,7 +208,10 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART1) {
-    tl_nextion_stm32_uart_error();
+    /* HAL v1.8.5 resets ErrorCode after a recoverable callback.  Preserve the
+       value at callback entry rather than re-reading it later. */
+    tl_nextion_stm32_uart_error_context(huart->ErrorCode, (uint32_t)huart->RxState,
+                                        (uint32_t)huart->gState);
   }
 }
 

@@ -4,29 +4,10 @@
 #include "ds18b20.h"
 #include "channel_service.h"
 #include "channel_model.h"
+#include "nextion_diagnostics.h"
 
 #include <stdint.h>
 #include <stdbool.h>
-
-typedef struct {
-    uint32_t received_commands;
-    uint32_t invalid_frames;
-    uint32_t rx_overflows;
-    uint32_t uart_errors;
-    uint32_t tx_commands;
-    uint32_t tx_errors;
-    uint32_t tx_retries;
-    uint32_t link_resets;
-    uint32_t link_recoveries;
-    uint32_t temperature_updates;
-    uint32_t snapshot_requests;
-    uint32_t snapshot_completed;
-    uint32_t snapshot_aborted;
-    uint32_t persistence_periodic_dropped;
-    uint32_t persistence_snapshot_dropped;
-    uint32_t persistence_ack_cancelled;
-    uint32_t persistence_mandatory_blocked;
-} TlNextionDiagnostics;
 
 typedef enum {
     TL_NEXTION_PERSISTENCE_NORMAL = 0U,
@@ -56,6 +37,12 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms);
 void tl_nextion_stm32_rx_complete(void);
 void tl_nextion_stm32_tx_complete(void);
 void tl_nextion_stm32_uart_error(void);
+/* Called by USART1_IRQHandler only after it observed a PE/FE/NE/ORE flag.
+ * The SR read is performed by the generated IRQ wrapper before HAL reads it. */
+void tl_nextion_stm32_uart_irq_entry(uint32_t sr, uint32_t cr1, uint32_t cr3);
+void tl_nextion_stm32_uart_irq_exit(void);
+void tl_nextion_stm32_uart_error_context(uint32_t error_code,
+                                         uint32_t rx_state, uint32_t g_state);
 /* True only when no Nextion TX command, ACK or snapshot is in flight. */
 bool tl_nextion_stm32_can_persist(void);
 /* Stop producing periodic traffic and drain/cancel existing work before Flash. */

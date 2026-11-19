@@ -19,7 +19,7 @@ endif()
 add_library(tl_model STATIC
   App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
   App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c
-  App/src/nextion_protocol.c App/src/nextion_display.c App/src/channel_service.c
+  App/src/nextion_protocol.c App/src/nextion_display.c App/src/nextion_diagnostics.c App/src/channel_service.c
   App/src/channel_snapshot.c App/src/nextion_snapshot_transfer.c App/src/config_journal.c App/src/flash_stm32.c App/src/flash_diagnostic.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -79,6 +79,18 @@ if(NOT TL_BUILD_FIRMWARE)
     target_compile_definitions(flash_diagnostic_test PRIVATE TL_ENABLE_FLASH_DIAGNOSTICS=1)
   endif()
   add_test(NAME flash_diagnostic COMMAND flash_diagnostic_test)
+  add_executable(nextion_diagnostics_test tests/host/nextion_diagnostics_test.c)
+  target_link_libraries(nextion_diagnostics_test PRIVATE tl_model)
+  target_compile_options(nextion_diagnostics_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME nextion_diagnostics COMMAND nextion_diagnostics_test)
+  add_executable(nextion_stm32_recovery_test
+    tests/host/nextion_stm32_recovery_test.c
+    tests/host/hal_mock/hal_uart_mock.c
+    App/src/nextion_stm32.c)
+  target_link_libraries(nextion_stm32_recovery_test PRIVATE tl_model)
+  target_include_directories(nextion_stm32_recovery_test BEFORE PRIVATE tests/host/hal_mock)
+  target_compile_options(nextion_stm32_recovery_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME nextion_stm32_recovery COMMAND nextion_stm32_recovery_test)
   return()
 endif()
 

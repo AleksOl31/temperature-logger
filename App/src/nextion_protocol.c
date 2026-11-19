@@ -120,9 +120,22 @@ static void tl_nextion_parse_text(TlNextionProtocol *protocol) {
     tl_nextion_event(protocol, &event);
 }
 
+static bool tl_nextion_command_error_code(uint8_t code) {
+    switch (code) {
+    case 0x00U: case 0x02U: case 0x03U: case 0x04U: case 0x05U: case 0x06U:
+    case 0x09U: case 0x11U: case 0x12U: case 0x1AU: case 0x1BU: case 0x1CU:
+    case 0x1DU: case 0x1EU: case 0x1FU: case 0x20U: case 0x23U:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void tl_nextion_dispatch_binary(TlNextionProtocol *protocol) {
     TlNextionEvent event = {0};
-    if (protocol->frame_length == 1U && protocol->frame[0] == 0x88U) {
+    if ((protocol->frame_length == 1U && protocol->frame[0] == 0x88U) ||
+        (protocol->frame_length == 3U && protocol->frame[0] == 0x00U &&
+         protocol->frame[1] == 0x00U && protocol->frame[2] == 0x00U)) {
         event.kind = TL_NEXTION_EVENT_READY;
     } else if (protocol->frame_length == 2U && protocol->frame[0] == 0x66U) {
         event.kind = TL_NEXTION_EVENT_PAGE;
@@ -130,6 +143,16 @@ static void tl_nextion_dispatch_binary(TlNextionProtocol *protocol) {
     } else if (protocol->frame_length == 1U && protocol->frame[0] == 0x01U) {
         event.kind = TL_NEXTION_EVENT_ACK;
         tl_nextion_ack(protocol, true);
+    } else if (protocol->frame_length == 1U &&
+               tl_nextion_command_error_code(protocol->frame[0])) {
+        event.kind = TL_NEXTION_EVENT_COMMAND_ERROR;
+        event.value = protocol->frame[0];
+    } else if (protocol->frame_length == 1U && protocol->frame[0] == 0x24U) {
+        event.kind = TL_NEXTION_EVENT_SERIAL_BUFFER_OVERFLOW;
+    } else if (protocol->frame_length >= 1U && protocol->frame[0] == 0x70U) {
+        event.kind = TL_NEXTION_EVENT_TEXT_DATA;
+    } else if (protocol->frame_length == 5U && protocol->frame[0] == 0x71U) {
+        event.kind = TL_NEXTION_EVENT_NUMBER_DATA;
     } else if (protocol->frame_length > 0U) {
         event.kind = TL_NEXTION_EVENT_ERROR;
         ++protocol->protocol_errors;

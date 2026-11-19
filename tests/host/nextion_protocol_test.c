@@ -72,6 +72,53 @@ static bool test_page_errors_and_bounded_queue(void) {
     return true;
 }
 
+static bool test_binary_results_are_classified_without_queue_side_effects(void) {
+    TlNextionProtocol protocol;
+    static const uint8_t documented_errors[] = {
+        0x00U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x09U, 0x11U, 0x12U,
+        0x1AU, 0x1BU, 0x1CU, 0x1DU, 0x1EU, 0x1FU, 0x20U, 0x23U
+    };
+    const uint8_t command_error_1a[] = {0x1AU, 0xFFU, 0xFFU, 0xFFU};
+    const uint8_t command_error_00[] = {0x00U, 0xFFU, 0xFFU, 0xFFU};
+    const uint8_t startup[] = {0x00U, 0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU};
+    const uint8_t number[] = {0x71U, 1U, 0U, 0U, 0U, 0xFFU, 0xFFU, 0xFFU};
+    const uint8_t text[] = {0x70U, 'O', 'K', 0xFFU, 0xFFU, 0xFFU};
+    const uint8_t overflow[] = {0x24U, 0xFFU, 0xFFU, 0xFFU};
+    const uint8_t unknown[] = {0x7FU, 0xFFU, 0xFFU, 0xFFU};
+    event_count = 0U;
+    for (size_t index = 0U; index < sizeof(documented_errors); ++index) {
+        uint8_t response[] = {documented_errors[index], 0xFFU, 0xFFU, 0xFFU};
+        tl_nextion_init(&protocol, on_event, NULL);
+        event_count = 0U;
+        feed(&protocol, response, sizeof(response));
+        CHECK(event_count == 1U && events[0].kind == TL_NEXTION_EVENT_COMMAND_ERROR &&
+              events[0].value == documented_errors[index] && protocol.protocol_errors == 0U);
+    }
+    tl_nextion_init(&protocol, on_event, NULL);
+    event_count = 0U;
+    CHECK(tl_nextion_queue_text(&protocol, "cfg.age.val=0"));
+    tl_nextion_mark_tx_started(&protocol);
+    feed(&protocol, command_error_1a, sizeof(command_error_1a));
+    CHECK(event_count == 1U && events[0].kind == TL_NEXTION_EVENT_COMMAND_ERROR &&
+          events[0].value == 0x1AU && protocol.tx_waiting_ack && protocol.tx_count == 1U);
+    feed(&protocol, command_error_00, sizeof(command_error_00));
+    CHECK(event_count == 2U && events[1].kind == TL_NEXTION_EVENT_COMMAND_ERROR &&
+          events[1].value == 0x00U);
+    feed(&protocol, startup, sizeof(startup));
+    CHECK(event_count == 3U && events[2].kind == TL_NEXTION_EVENT_READY);
+    feed(&protocol, number, sizeof(number));
+    CHECK(event_count == 4U && events[3].kind == TL_NEXTION_EVENT_NUMBER_DATA);
+    feed(&protocol, text, sizeof(text));
+    CHECK(event_count == 5U && events[4].kind == TL_NEXTION_EVENT_TEXT_DATA);
+    feed(&protocol, overflow, sizeof(overflow));
+    CHECK(event_count == 6U && events[5].kind == TL_NEXTION_EVENT_SERIAL_BUFFER_OVERFLOW);
+    feed(&protocol, unknown, sizeof(unknown));
+    CHECK(protocol.protocol_errors == 1U && protocol.tx_waiting_ack && protocol.tx_count == 1U);
+    feed(&protocol, (const uint8_t[]){0x1AU, 0xFFU, 0xFFU, 0x7FU}, 4U);
+    CHECK(protocol.tx_waiting_ack && protocol.tx_count == 1U);
+    return true;
+}
+
 static bool test_persistence_discards_only_disposable_traffic(void) {
     TlNextionProtocol protocol;
     const TlNextionTxCommand *command;
@@ -143,6 +190,7 @@ int main(void) {
     if (!test_commands_and_fragments() || !test_binary_queue_and_overflow() ||
         !test_page_errors_and_bounded_queue() ||
         !test_persistence_discards_only_disposable_traffic() ||
+        !test_binary_results_are_classified_without_queue_side_effects() ||
         !test_binding_commands()) return 1;
     puts("PASS nextion protocol");
     return 0;

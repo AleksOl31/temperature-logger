@@ -23,6 +23,7 @@
 #include "usart.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "nextion_stm32.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -203,7 +204,15 @@ void SysTick_Handler(void)
 
 void USART1_IRQHandler(void)
 {
+  uint32_t sr = READ_REG(huart1.Instance->SR);
+  if ((sr & (USART_SR_PE | USART_SR_FE | USART_SR_NE | USART_SR_ORE)) != 0U) {
+    /* A single SR read does not clear F4 error flags.  HAL immediately takes
+       its own SR snapshot; no DR access is added by this instrumentation. */
+    tl_nextion_stm32_uart_irq_entry(sr, READ_REG(huart1.Instance->CR1),
+                                    READ_REG(huart1.Instance->CR3));
+  }
   HAL_UART_IRQHandler(&huart1);
+  tl_nextion_stm32_uart_irq_exit();
 }
 
 /* USER CODE END 1 */
