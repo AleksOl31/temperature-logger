@@ -16,7 +16,7 @@ static TlChannelPersistStatus persist_fake(void *context, const TlChannelConfigu
         TL_CHANNEL_PERSIST_SAVED : TL_CHANNEL_PERSIST_FAILED;
 }
 int main(void) {
-    TlChannelModel model, service_model; TlDs18b20Service service = {0}; TlDs18b20Rom one = make_rom(1U), two = make_rom(2U); const uint8_t name[] = {0xD2U,0xC5U,0xD1U,0xD2U};
+    TlChannelModel model, service_model; TlDs18b20Service service = {0}; TlDs18b20Rom one = make_rom(1U), two = make_rom(2U), three = make_rom(3U); const uint8_t name[] = {0xD2U,0xC5U,0xD1U,0xD2U};
     TlChannelService binding; PersistenceFake persistence_fake = { false, false, 0U }; TlNextionEvent event = { .kind = TL_NEXTION_EVENT_BINDING, .request_id = 99U, .binding_action = 0U };
     tl_channel_model_init(&model);
     for (size_t i = 0U; i < TL_LOGICAL_CHANNEL_COUNT; ++i) { assert(tl_channel_committed(&model,(uint8_t)i)->enabled); assert(!tl_channel_committed(&model,(uint8_t)i)->assigned); }
@@ -80,6 +80,11 @@ int main(void) {
     tl_channel_refresh_measurements(&model,&service,2100U); assert(tl_channel_measurement(&model,0U)->status == TL_CHANNEL_OK);
     service.devices[4].measurement_valid=true;
     service.devices[4].present=false; tl_channel_refresh_measurements(&model,&service,2100U); assert(tl_channel_measurement(&model,0U)->status == TL_CHANNEL_ABSENT);
+    /* A committed replacement must invalidate the old value before the next
+       DS18B20 refresh; otherwise a consumer could relabel it as the new ROM. */
+    tl_channel_begin_draft(&model); assert(tl_channel_draft_assign(&model,0U,&three,true) == TL_CHANNEL_RESULT_OK); assert(tl_channel_apply_draft(&model) == TL_CHANNEL_RESULT_OK);
+    assert(!tl_channel_measurement(&model,0U)->has_valid_measurement);
+    assert(tl_channel_measurement(&model,0U)->status == TL_CHANNEL_INVALID);
     tl_channel_begin_draft(&model); assert(tl_channel_draft_set_enabled(&model,0U,false) == TL_CHANNEL_RESULT_OK); assert(tl_channel_apply_draft(&model) == TL_CHANNEL_RESULT_OK); tl_channel_refresh_measurements(&model,&service,2200U); assert(tl_channel_measurement(&model,0U)->status == TL_CHANNEL_DISABLED);
     return 0;
 }

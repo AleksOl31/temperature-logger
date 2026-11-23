@@ -3,6 +3,7 @@
 
 #include "ds18b20.h"
 #include "flash_diagnostic.h"
+#include "telemetry_snapshot.h"
 
 #include <stdint.h>
 
@@ -28,6 +29,12 @@ void tl_app_init(void);
 void tl_app_poll(void);
 void tl_app_stop(void);
 uint32_t tl_app_monotonic_ms(void);
+/* Non-owning view for immediate synchronous main-loop reads only.  Do not
+   retain it across a later tl_app_poll() that may refresh the store. */
+const TlTelemetrySnapshot *tl_app_telemetry_snapshot(void);
+/* Stable caller-owned copy for a future packet encoder.  It neither captures
+   new data nor accesses a hardware or transport subsystem. */
+bool tl_app_telemetry_snapshot_copy(TlTelemetrySnapshot *out_snapshot);
 void tl_app_process_diagnostic_requests(TlDs18b20Service *service);
 
 #endif

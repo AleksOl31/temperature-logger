@@ -43,3 +43,8 @@ STM32Cube F4, `App` — тестируемая логика, `tests/host` — ho
 аппаратных испытаний описаны в `docs/stage-4a-rs485-transport.md`. Штатная
 прошивка инициализирует транспорт как пассивный приёмник; она не создаёт
 тестовые, Modbus RTU или Galileosky-кадры самостоятельно.
+
+Stage 4B добавляет внутренний read-only `TelemetrySnapshot` десяти логических
+каналов: только committed-конфигурация, valid/fresh и безопасное copy-out API
+для будущего encoder. Снимок пока не передаётся и не отображается; подробности
+и результаты проверок приведены в `docs/stage-4b-telemetry-snapshot.md`.

@@ -6,6 +6,20 @@ static bool rom_equal(const TlDs18b20Rom *a, const TlDs18b20Rom *b) {
     return memcmp(a->bytes, b->bytes, TL_DS18B20_ROM_SIZE) == 0;
 }
 
+static bool binding_changed(const TlChannelConfiguration *before,
+                            const TlChannelConfiguration *after) {
+    return before->assigned != after->assigned ||
+           (before->assigned && !rom_equal(&before->rom, &after->rom));
+}
+
+static void clear_measurement_for_configuration(TlChannelMeasurement *measurement,
+                                                const TlChannelConfiguration *configuration) {
+    memset(measurement, 0, sizeof(*measurement));
+    measurement->status = !configuration->enabled ? TL_CHANNEL_DISABLED :
+                          !configuration->assigned ? TL_CHANNEL_UNASSIGNED :
+                                                     TL_CHANNEL_INVALID;
+}
+
 bool tl_channel_index_is_valid(size_t index) { return index < TL_LOGICAL_CHANNEL_COUNT; }
 
 static bool draft_has_rom(const TlChannelModel *model, uint8_t skip, const TlDs18b20Rom *rom) {
@@ -85,7 +99,20 @@ TlChannelResult tl_channel_apply_draft(TlChannelModel *model) {
     if (model == NULL) return TL_CHANNEL_RESULT_INVALID_ARGUMENT;
     if (!model->draft_active) return TL_CHANNEL_RESULT_DRAFT_INACTIVE;
     result = tl_channel_validate_configuration(model->draft);
-    if (result == TL_CHANNEL_RESULT_OK) { memcpy(model->committed, model->draft, sizeof(model->committed)); model->draft_active = false; }
+    if (result == TL_CHANNEL_RESULT_OK) {
+        for (uint8_t i = 0U; i < TL_LOGICAL_CHANNEL_COUNT; ++i) {
+            if (binding_changed(&model->committed[i], &model->draft[i])) {
+                /* A measurement is meaningful only for the ROM that produced it.
+                   Clear it synchronously with a committed binding change, rather
+                   than allowing a caller to observe an old temperature before the
+                   next DS18B20 refresh. */
+                clear_measurement_for_configuration(&model->measurement[i],
+                                                    &model->draft[i]);
+            }
+        }
+        memcpy(model->committed, model->draft, sizeof(model->committed));
+        model->draft_active = false;
+    }
     return result;
 }
 void tl_channel_refresh_measurements(TlChannelModel *model, const TlDs18b20Service *service, uint32_t now_ms) {

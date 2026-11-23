@@ -9,6 +9,7 @@
 #include "flash_stm32.h"
 #include "flash_diagnostic.h"
 #include "microsecond_time.h"
+#include "telemetry_snapshot_store.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -47,6 +48,7 @@ void tl_app_process_diagnostic_requests(TlDs18b20Service *service) {
 
 static TlDs18b20Service ds18b20_service;
 static TlChannelModel channel_model;
+static TlTelemetrySnapshotStore telemetry_snapshot_store;
 #if TL_ENABLE_RS485_TEST_MODE
 static uint8_t rs485_test_medium[32];
 static uint8_t rs485_test_maximum[TL_RS485_TX_MAX_BYTES];
@@ -924,6 +926,12 @@ void tl_app_init(void) {
     tl_ds18b20_set_cycle_started_callback(&ds18b20_service,
                                           tl_poll_indicator_cycle_started,
                                           &poll_indicator);
+    /* Capture only after committed CFG1 has been restored and the DS18B20
+       service exists.  No first measurement is required: channels correctly
+       begin as invalid until the first successful read. */
+    tl_telemetry_snapshot_store_init(&telemetry_snapshot_store);
+    (void)tl_telemetry_snapshot_store_update(&telemetry_snapshot_store,
+                                              &channel_model, HAL_GetTick());
     tl_nextion_stm32_init(&ds18b20_service, &channel_service, &channel_model, HAL_GetTick());
     /* No frame is enqueued here: USART6 remains a passive receiver until a
        future protocol layer explicitly submits bytes. */
@@ -968,6 +976,12 @@ void tl_app_poll(void) {
     tl_rs485_h2_poll(&rs485_h2_test);
 #endif
     tl_app_process_normal_commit();
+    /* This is deliberately after all model-mutating work in this pass,
+       including a completed committed configuration change.  Four captures
+       per second bound fresh/stale publication latency to 250 ms without
+       copying ten channels in every main-loop iteration. */
+    (void)tl_telemetry_snapshot_store_update(&telemetry_snapshot_store,
+                                              &channel_model, HAL_GetTick());
 #endif
 }
 
@@ -983,5 +997,22 @@ uint32_t tl_app_monotonic_ms(void) {
     return HAL_GetTick();
 #else
     return 0U;
+#endif
+}
+
+const TlTelemetrySnapshot *tl_app_telemetry_snapshot(void) {
+#ifdef TL_TARGET_STM32
+    return tl_telemetry_snapshot_store_snapshot(&telemetry_snapshot_store);
+#else
+    return NULL;
+#endif
+}
+
+bool tl_app_telemetry_snapshot_copy(TlTelemetrySnapshot *out_snapshot) {
+#ifdef TL_TARGET_STM32
+    return tl_telemetry_snapshot_store_copy(&telemetry_snapshot_store, out_snapshot);
+#else
+    (void)out_snapshot;
+    return false;
 #endif
 }
