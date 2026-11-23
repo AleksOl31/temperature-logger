@@ -40,9 +40,22 @@ void tl_app_process_diagnostic_requests(TlDs18b20Service *service) {
 #ifdef TL_TARGET_STM32
 #include "main.h"
 #include "onewire_stm32.h"
+#include "rs485_stm32.h"
+#if TL_ENABLE_RS485_H2_TEST_MODE
+#include "rs485_h2_test.h"
+#endif
 
 static TlDs18b20Service ds18b20_service;
 static TlChannelModel channel_model;
+#if TL_ENABLE_RS485_TEST_MODE
+static uint8_t rs485_test_medium[32];
+static uint8_t rs485_test_maximum[TL_RS485_TX_MAX_BYTES];
+static const uint8_t rs485_test_one[] = { 0xD3U };
+static const uint8_t rs485_test_short[] = { 0x9AU, 0x00U, 0xFFU, 0x5CU, 0xE1U };
+#endif
+#if TL_ENABLE_RS485_H2_TEST_MODE
+static TlRs485H2Test rs485_h2_test;
+#endif
 static TlChannelService channel_service;
 static TlPollIndicator poll_indicator;
 static TlFlashStm32 config_flash;
@@ -912,6 +925,28 @@ void tl_app_init(void) {
                                           tl_poll_indicator_cycle_started,
                                           &poll_indicator);
     tl_nextion_stm32_init(&ds18b20_service, &channel_service, &channel_model, HAL_GetTick());
+    /* No frame is enqueued here: USART6 remains a passive receiver until a
+       future protocol layer explicitly submits bytes. */
+    tl_rs485_stm32_init(tl_microseconds_now());
+#if TL_ENABLE_RS485_H2_TEST_MODE
+    /* H2 starts passively in RX.  It can only enqueue an answer after a
+       complete, CRC-checked request has been read via the public transport. */
+    tl_rs485_h2_init(&rs485_h2_test, tl_rs485_stm32_transport());
+#elif TL_ENABLE_RS485_TEST_MODE
+    /* This image is deliberately distinct from production: exactly four
+       arbitrary binary frames are queued once, with no retry or schedule. */
+    for (uint16_t i = 0U; i < sizeof(rs485_test_medium); ++i)
+        rs485_test_medium[i] = (uint8_t)(0xA5U ^ (uint8_t)(i * 37U));
+    for (uint16_t i = 0U; i < sizeof(rs485_test_maximum); ++i)
+        rs485_test_maximum[i] = (uint8_t)(0x3CU ^ (uint8_t)(i * 73U));
+    {
+        TlRs485Transport *rs485 = tl_rs485_stm32_transport();
+        (void)tl_rs485_transport_enqueue(rs485, rs485_test_one, sizeof(rs485_test_one));
+        (void)tl_rs485_transport_enqueue(rs485, rs485_test_short, sizeof(rs485_test_short));
+        (void)tl_rs485_transport_enqueue(rs485, rs485_test_medium, sizeof(rs485_test_medium));
+        (void)tl_rs485_transport_enqueue(rs485, rs485_test_maximum, sizeof(rs485_test_maximum));
+    }
+#endif
 #endif
 }
 
@@ -928,6 +963,10 @@ void tl_app_poll(void) {
     tl_app_process_diagnostic_requests(&ds18b20_service);
     tl_poll_indicator_poll(&poll_indicator, HAL_GetTick());
     tl_nextion_stm32_poll(&ds18b20_service, HAL_GetTick());
+    tl_rs485_stm32_poll(tl_microseconds_now());
+#if TL_ENABLE_RS485_H2_TEST_MODE
+    tl_rs485_h2_poll(&rs485_h2_test);
+#endif
     tl_app_process_normal_commit();
 #endif
 }

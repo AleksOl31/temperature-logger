@@ -215,4 +215,14 @@ void USART1_IRQHandler(void)
   tl_nextion_stm32_uart_irq_exit();
 }
 
+void USART6_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart6);
+}
+
+void DMA2_Stream1_IRQHandler(void)
+{
+  HAL_DMA_IRQHandler(&hdma_usart6_rx);
+}
+
 /* USER CODE END 1 */

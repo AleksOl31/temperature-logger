@@ -9,6 +9,17 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(TL_BUILD_FIRMWARE "Собрать прошивку STM32" OFF)
 option(TL_ENABLE_NUCLEO_LD2 "Включить индикацию циклов DS18B20 на PA5/LD2" ON)
 option(TL_ENABLE_FLASH_DIAGNOSTICS "Разрешить одноразовый Flash mailbox для стенда" OFF)
+option(TL_ENABLE_RS485_TEST_MODE "Разрешить конечную серию кадров USART6 только в тестовом ARM-образе" OFF)
+option(TL_ENABLE_RS485_H2_TEST_MODE "Разрешить тестовый двунаправленный протокол USART6 только в ARM-образе H2" OFF)
+set(TL_RS485_TEST_BAUD "9600" CACHE STRING
+    "Скорость USART6 только для ARM-образа с TL_ENABLE_RS485_TEST_MODE=ON")
+
+if(NOT TL_RS485_TEST_BAUD MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "TL_RS485_TEST_BAUD must be a positive integer")
+endif()
+if(TL_ENABLE_RS485_TEST_MODE AND TL_ENABLE_RS485_H2_TEST_MODE)
+  message(FATAL_ERROR "H1 and H2 RS-485 test modes are mutually exclusive")
+endif()
 
 if(TL_ENABLE_NUCLEO_LD2)
   set(TL_ENABLE_NUCLEO_LD2_VALUE 1)
@@ -19,7 +30,7 @@ endif()
 add_library(tl_model STATIC
   App/src/channel_model.c App/src/app.c App/src/microsecond_time.c
   App/src/onewire_bus.c App/src/ds18b20.c App/src/poll_indicator.c
-  App/src/nextion_protocol.c App/src/nextion_display.c App/src/nextion_diagnostics.c App/src/channel_service.c
+  App/src/nextion_protocol.c App/src/nextion_display.c App/src/nextion_diagnostics.c App/src/rs485_transport.c App/src/rs485_dma_rx.c App/src/channel_service.c
   App/src/channel_snapshot.c App/src/nextion_snapshot_transfer.c App/src/config_journal.c App/src/flash_stm32.c App/src/flash_diagnostic.c)
 target_include_directories(tl_model PUBLIC App/include)
 target_compile_options(tl_model PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -29,6 +40,20 @@ if(TL_ENABLE_FLASH_DIAGNOSTICS)
 else()
   target_compile_definitions(tl_model PRIVATE TL_ENABLE_FLASH_DIAGNOSTICS=0)
 endif()
+if(TL_ENABLE_RS485_TEST_MODE)
+  target_compile_definitions(tl_model PRIVATE TL_ENABLE_RS485_TEST_MODE=1)
+  set(TL_RS485_UART_BAUD_VALUE ${TL_RS485_TEST_BAUD})
+else()
+  target_compile_definitions(tl_model PRIVATE TL_ENABLE_RS485_TEST_MODE=0)
+  # Production and Flash-diagnostic images must never inherit a bench baud.
+  set(TL_RS485_UART_BAUD_VALUE 115200)
+endif()
+if(TL_ENABLE_RS485_H2_TEST_MODE)
+  target_compile_definitions(tl_model PRIVATE TL_ENABLE_RS485_H2_TEST_MODE=1)
+else()
+  target_compile_definitions(tl_model PRIVATE TL_ENABLE_RS485_H2_TEST_MODE=0)
+endif()
+target_compile_definitions(tl_model PRIVATE TL_RS485_UART_BAUD=${TL_RS485_UART_BAUD_VALUE})
 
 if(NOT TL_BUILD_FIRMWARE)
   enable_testing()
@@ -91,7 +116,25 @@ if(NOT TL_BUILD_FIRMWARE)
   target_include_directories(nextion_stm32_recovery_test BEFORE PRIVATE tests/host/hal_mock)
   target_compile_options(nextion_stm32_recovery_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME nextion_stm32_recovery COMMAND nextion_stm32_recovery_test)
+  add_executable(rs485_transport_test tests/host/rs485_transport_test.c)
+  target_link_libraries(rs485_transport_test PRIVATE tl_model)
+  target_compile_options(rs485_transport_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME rs485_transport COMMAND rs485_transport_test)
+  add_executable(rs485_h2_test tests/host/rs485_h2_test.c App/src/rs485_h2_test.c)
+  target_link_libraries(rs485_h2_test PRIVATE tl_model)
+  target_compile_options(rs485_h2_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME rs485_h2 COMMAND rs485_h2_test)
+  add_executable(rs485_dma_rx_test tests/host/rs485_dma_rx_test.c App/src/rs485_h2_test.c)
+  target_link_libraries(rs485_dma_rx_test PRIVATE tl_model)
+  target_compile_options(rs485_dma_rx_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME rs485_dma_rx COMMAND rs485_dma_rx_test)
   return()
+endif()
+
+if(TL_ENABLE_RS485_H2_TEST_MODE)
+  # This protocol object is omitted from ordinary and flash-diagnostic ARM
+  # images; host tests compile it directly above.
+  target_sources(tl_model PRIVATE App/src/rs485_h2_test.c)
 endif()
 
 target_compile_definitions(tl_model PRIVATE TL_TARGET_STM32 STM32F446xx USE_HAL_DRIVER)
@@ -118,12 +161,13 @@ set(TL_HAL_SOURCES
 
 add_executable(temperature_logger.elf
   Src/main.c Src/gpio.c Src/tim.c Src/usart.c Src/stm32f4xx_hal_msp.c Src/stm32f4xx_it.c
-  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s App/src/onewire_stm32.c App/src/nextion_stm32.c ${TL_HAL_SOURCES})
+  Src/system_stm32f4xx.c Src/startup_stm32f446xx.s App/src/onewire_stm32.c App/src/nextion_stm32.c App/src/rs485_stm32.c ${TL_HAL_SOURCES})
 target_link_libraries(temperature_logger.elf PRIVATE tl_model)
 target_include_directories(temperature_logger.elf PRIVATE
   Inc App/include Drivers/STM32F4xx_HAL_Driver/Inc
   Drivers/CMSIS/Include Drivers/CMSIS/Device/ST/STM32F4xx/Include)
-target_compile_definitions(temperature_logger.elf PRIVATE STM32F446xx USE_HAL_DRIVER TL_TARGET_STM32)
+target_compile_definitions(temperature_logger.elf PRIVATE STM32F446xx USE_HAL_DRIVER TL_TARGET_STM32
+  TL_RS485_UART_BAUD=${TL_RS485_UART_BAUD_VALUE})
 target_compile_options(temperature_logger.elf PRIVATE
   -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffunction-sections -fdata-sections
   -Wall -Wextra -Wpedantic)
