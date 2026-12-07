@@ -63,6 +63,8 @@ void Error_Handler(void);
 #define RS485_DE_RE_GPIO_Port GPIOB
 #define ONEWIRE_BUS_Pin GPIO_PIN_5
 #define ONEWIRE_BUS_GPIO_Port GPIOB
+#define USER_BUTTON_Pin GPIO_PIN_13
+#define USER_BUTTON_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
 

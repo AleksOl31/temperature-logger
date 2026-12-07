@@ -63,6 +63,9 @@ typedef struct {
 } TlNextionEvent;
 
 typedef void (*TlNextionEventCallback)(const TlNextionEvent *event, void *context);
+/* Complete non-Nextion service line.  It is invoked from foreground poll,
+ * never from ISR.  A NULL callback keeps the line unavailable. */
+typedef void (*TlNextionServiceLineCallback)(const char *line, void *context);
 
 typedef struct {
     uint8_t kind;
@@ -97,10 +100,15 @@ typedef struct {
     uint32_t protocol_errors;
     TlNextionEventCallback callback;
     void *context;
+    TlNextionServiceLineCallback service_line_callback;
+    void *service_line_context;
 } TlNextionProtocol;
 
 void tl_nextion_init(TlNextionProtocol *protocol, TlNextionEventCallback callback,
                      void *context);
+void tl_nextion_set_service_line_callback(TlNextionProtocol *protocol,
+                                          TlNextionServiceLineCallback callback,
+                                          void *context);
 /* ISR-safe single-byte producer. Parsing and callbacks run only from poll(). */
 void tl_nextion_rx_isr(TlNextionProtocol *protocol, uint8_t byte);
 void tl_nextion_poll(TlNextionProtocol *protocol);

@@ -1,4 +1,5 @@
 #include "telemetry_snapshot.h"
+#include "measurement_cycle.h"
 
 #include <string.h>
 
@@ -31,6 +32,32 @@ void tl_telemetry_snapshot_capture(TlTelemetrySnapshot *snapshot,
         if (channel->valid) {
             channel->temperature_x100 = measurement->temperature_x100;
             channel->measurement_timestamp_ms = measurement->measurement_timestamp_ms;
+        }
+    }
+}
+
+void tl_telemetry_snapshot_capture_cycle(TlTelemetrySnapshot *snapshot,
+                                         const TlChannelModel *model,
+                                         const TlMeasurementCycle *cycle,
+                                         uint32_t captured_at_ms) {
+    const TlMeasurementCycleMetadata *metadata;
+
+    tl_telemetry_snapshot_capture(snapshot, model, captured_at_ms);
+    if (snapshot == NULL) return;
+    metadata = tl_measurement_cycle_completed_metadata(cycle);
+    for (uint8_t index = 0U; index < TL_LOGICAL_CHANNEL_COUNT; ++index) {
+        TlTelemetryChannel *channel = &snapshot->channels[index];
+
+        if (!channel->enabled || !channel->bound) continue;
+        if (metadata == NULL ||
+            !tl_measurement_cycle_completed_channel_matches(cycle, index) ||
+            channel->measurement_timestamp_ms != metadata->cycle_reference_ms) {
+            /* A retained value from an earlier cycle must never be emitted as
+               a measurement of the most recently completed common Convert T. */
+            channel->valid = false;
+            channel->fresh = false;
+            channel->temperature_x100 = 0;
+            channel->measurement_timestamp_ms = 0U;
         }
     }
 }

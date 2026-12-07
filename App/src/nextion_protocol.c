@@ -61,6 +61,15 @@ static void tl_nextion_parse_text(TlNextionProtocol *protocol) {
     TlNextionEvent event = {0};
     const uint8_t *text = protocol->frame;
     uint16_t value;
+    if (protocol->frame_length >= 4U && memcmp(text, "UTC,", 4U) == 0) {
+        if (protocol->service_line_callback == NULL) {
+            ++protocol->protocol_errors;
+        } else {
+            protocol->service_line_callback((const char *)text,
+                                            protocol->service_line_context);
+        }
+        return;
+    }
     if (protocol->frame_length < 4U || memcmp(text, "TR,", 3U) != 0) {
         ++protocol->protocol_errors;
         return;
@@ -167,6 +176,14 @@ void tl_nextion_init(TlNextionProtocol *protocol, TlNextionEventCallback callbac
     memset(protocol, 0, sizeof(*protocol));
     protocol->callback = callback;
     protocol->context = context;
+}
+
+void tl_nextion_set_service_line_callback(TlNextionProtocol *protocol,
+                                          TlNextionServiceLineCallback callback,
+                                          void *context) {
+    if (protocol == NULL) return;
+    protocol->service_line_callback = callback;
+    protocol->service_line_context = context;
 }
 
 void tl_nextion_rx_isr(TlNextionProtocol *protocol, uint8_t byte) {

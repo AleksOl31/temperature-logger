@@ -79,6 +79,15 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(ONEWIRE_BUS_GPIO_Port, &GPIO_InitStruct);
 
+#if TL_ENABLE_RTC_BOOTSTRAP_COMMISSIONING
+  /* B1/USER is PC13 and active high.  Foreground polling intentionally keeps
+     commissioning out of EXTI and prevents an IRQ from gaining RTC authority. */
+  GPIO_InitStruct.Pin = USER_BUTTON_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(USER_BUTTON_GPIO_Port, &GPIO_InitStruct);
+#endif
+
 }
 
 /* USER CODE BEGIN 2 */

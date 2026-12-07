@@ -244,6 +244,52 @@ static void test_snapshot_remote_error_aborts_without_timeout(void) {
     assert(tl_nextion_diagnostics.snapshot_requests == 2U);
 }
 
+static bool last_tx_starts_with(const char *prefix) {
+    size_t length = strlen(prefix);
+    return tl_hal_uart_mock.last_tx_size >= length &&
+           memcmp(tl_hal_uart_mock.last_tx, prefix, length) == 0;
+}
+
+static void test_clock_presentation_is_read_only_monitor_and_clock_scoped_and_coherent(void) {
+    TestContext context;
+    TlRtcCalendar calendar = {2028U, 2U, 29U, 4U, 23U, 59U, 58U};
+    static const uint8_t monitor_page[] = {0x66U, 0x01U, 0xFFU, 0xFFU, 0xFFU};
+    bool date_seen = false;
+    bool trust_seen = false;
+    bool status_seen = false;
+    bool commit_seen = false;
+
+    init_transport(&context);
+    /* Only the monitor and clock pages opt in to periodic RTC presentation. */
+    tl_nextion_stm32_publish_utc_clock(&calendar, TL_RTC_TRUST_TRUSTED, true, 0U);
+    deliver_binary(monitor_page, sizeof(monitor_page));
+    tl_nextion_stm32_poll(&context.sensors, 0U);
+    tl_nextion_stm32_publish_utc_clock(&calendar, TL_RTC_TRUST_TRUSTED, true, 0U);
+
+    for (uint32_t now_ms = 1U; now_ms < 100U && !commit_seen; ++now_ms) {
+        if (tl_hal_uart_mock.tx_active) {
+            date_seen = date_seen || last_tx_starts_with("clock.utcdatein.txt=\"29.02.2028 23:59:58 UTC\"");
+            trust_seen = trust_seen || last_tx_starts_with("clock.utctrustin.txt=\"TRUSTED\"");
+            status_seen = status_seen || last_tx_starts_with("clock.utcstatusi.txt=\"UTC trusted\"");
+            commit_seen = commit_seen || last_tx_starts_with("clock.utcseq.val=1");
+            finish_active_tx();
+            deliver_ack();
+        }
+        tl_nextion_stm32_poll(&context.sensors, now_ms);
+    }
+    assert(date_seen && trust_seen && status_seen && commit_seen);
+    /* A second call before one second elapsed must not create another frame. */
+    tl_nextion_stm32_publish_utc_clock(&calendar, TL_RTC_TRUST_TRUSTED, true, 500U);
+    for (uint32_t now_ms = 100U; now_ms < 600U; ++now_ms) {
+        if (tl_hal_uart_mock.tx_active) {
+            assert(!last_tx_starts_with("clock.utcseq.val=2"));
+            finish_active_tx();
+            deliver_ack();
+        }
+        tl_nextion_stm32_poll(&context.sensors, now_ms);
+    }
+}
+
 int main(void) {
     test_normal_rx_rearms_one_byte();
     test_ore_rxne_clears_before_rearm();
@@ -257,5 +303,6 @@ int main(void) {
     test_remote_error_without_waiting_command_is_orphan();
     test_remote_error_after_timeout_can_match_next_command();
     test_snapshot_remote_error_aborts_without_timeout();
+    test_clock_presentation_is_read_only_monitor_and_clock_scoped_and_coherent();
     return 0;
 }

@@ -5,6 +5,8 @@
 #include "channel_service.h"
 #include "channel_model.h"
 #include "nextion_diagnostics.h"
+#include "rtc_adapter.h"
+#include "galileosky_delivery.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -53,5 +55,22 @@ void tl_nextion_stm32_resume_after_persistence(uint32_t now_ms);
 bool tl_nextion_stm32_publish_binding_reply(const TlBindingReply *reply);
 void tl_nextion_stm32_get_persistence_snapshot(TlNextionPersistenceSnapshot *snapshot,
                                                uint32_t now_ms);
+/* Only a special commissioning application registers this ingress. */
+void tl_nextion_stm32_set_service_line_callback(TlNextionServiceLineCallback callback,
+                                                void *context);
+/* Sends ordinary Nextion property assignments, each FF-terminated by the
+ * established transmitter.  It does not invent a second UART protocol. */
+void tl_nextion_stm32_publish_utc_setup(const char *state, const char *info,
+                                        const char *nonce, uint32_t remaining_seconds);
+/* Read-only RTC presentation for the monitor and clock pages.  The calendar
+ * and trust state are captured by the caller as one snapshot; this function
+ * never touches the RTC, backup domain or UTC-setup authorization state. */
+void tl_nextion_stm32_publish_utc_clock(const TlRtcCalendar *calendar,
+                                        TlRtcTrustState trust_state,
+                                        bool calendar_valid, uint32_t now_ms);
+/* Publishes a read-only projection of the existing Galileosky ACK tracker.
+ * No transport state, retry policy, or server protocol is changed here. */
+void tl_nextion_stm32_publish_galileosky_status(
+    const TlGalileoskyDeliveryLinkStatus *status, uint32_t now_ms);
 
 #endif

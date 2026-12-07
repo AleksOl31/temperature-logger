@@ -2,8 +2,10 @@
   "version": 6,
   "configurePresets": [
     {"name":"host-debug","displayName":"Host Debug","generator":"Ninja","binaryDir":"${sourceDir}/build/host-debug","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug","TL_BUILD_FIRMWARE":"OFF","CMAKE_C_COMPILER":"C:/msys64/ucrt64/bin/gcc.exe"}},
-    {"name":"nucleo-debug","displayName":"Nucleo-F446RE Debug","generator":"Ninja","binaryDir":"${sourceDir}/build/nucleo-debug","toolchainFile":"${sourceDir}/cmake/toolchains/arm-none-eabi-gcc.cmake","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug","TL_BUILD_FIRMWARE":"ON"}}
+    {"name":"nucleo-debug","displayName":"Nucleo-F446RE Debug (not flashable when over 64 KiB)","generator":"Ninja","binaryDir":"${sourceDir}/build/nucleo-debug","toolchainFile":"${sourceDir}/cmake/toolchains/arm-none-eabi-gcc.cmake","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug","TL_BUILD_FIRMWARE":"ON"}},
+    {"name":"nucleo-production-os","displayName":"Nucleo-F446RE Production (-Os)","generator":"Ninja","binaryDir":"${sourceDir}/build/nucleo-production-os","toolchainFile":"${sourceDir}/cmake/toolchains/arm-none-eabi-gcc.cmake","cacheVariables":{"CMAKE_BUILD_TYPE":"MinSizeRel","TL_BUILD_FIRMWARE":"ON"}},
+    {"name":"nucleo-g2-h-ux2-os","displayName":"Nucleo-F446RE G2-H UX2 UTC Setup (-Os)","generator":"Ninja","binaryDir":"${sourceDir}/build/nucleo-g2-h-ux2-os","toolchainFile":"${sourceDir}/cmake/toolchains/arm-none-eabi-gcc.cmake","cacheVariables":{"CMAKE_BUILD_TYPE":"MinSizeRel","TL_BUILD_FIRMWARE":"ON","TL_ENABLE_GALILEOSKY_TX":"ON","TL_ENABLE_UTC_SETUP_COMMISSIONING":"ON"}}
   ],
-  "buildPresets": [{"name":"host-debug","configurePreset":"host-debug"},{"name":"nucleo-debug","configurePreset":"nucleo-debug"}],
+  "buildPresets": [{"name":"host-debug","configurePreset":"host-debug"},{"name":"nucleo-debug","configurePreset":"nucleo-debug"},{"name":"nucleo-production-os","configurePreset":"nucleo-production-os"},{"name":"nucleo-g2-h-ux2-os","configurePreset":"nucleo-g2-h-ux2-os"}],
   "testPresets": [{"name":"host-debug","configurePreset":"host-debug","output":{"outputOnFailure":true}}]
 }

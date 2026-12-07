@@ -7,10 +7,18 @@
 
 static TlNextionEvent events[8];
 static unsigned event_count;
+static char service_line[48];
+static unsigned service_line_count;
 
 static void on_event(const TlNextionEvent *event, void *context) {
     (void)context;
     if (event_count < 8U) events[event_count++] = *event;
+}
+
+static void on_service_line(const char *line, void *context) {
+    (void)context;
+    ++service_line_count;
+    (void)snprintf(service_line, sizeof(service_line), "%s", line);
 }
 
 static void feed(TlNextionProtocol *protocol, const uint8_t *data, size_t length) {
@@ -30,6 +38,29 @@ static bool test_commands_and_fragments(void) {
     CHECK(event_count == 3U && events[0].kind == TL_NEXTION_EVENT_COUNT &&
           events[0].value == 10U && events[1].kind == TL_NEXTION_EVENT_OUTPUT &&
           events[2].kind == TL_NEXTION_EVENT_QUERY);
+    return true;
+}
+
+static bool test_service_lines_are_opt_in_and_complete(void) {
+    TlNextionProtocol protocol;
+    static const uint8_t partial[] = "UTC,ARM\r";
+    static const uint8_t finish[] = "\nTR,Q\r\n";
+    static const uint8_t set[] = "UTC,SET,2147483648,17\r\n";
+    tl_nextion_init(&protocol, on_event, NULL);
+    service_line_count = 0U;
+    feed(&protocol, partial, sizeof(partial) - 1U);
+    CHECK(service_line_count == 0U);
+    feed(&protocol, finish, sizeof(finish) - 1U);
+    CHECK(service_line_count == 0U && protocol.protocol_errors == 1U &&
+          event_count >= 1U);
+    tl_nextion_set_service_line_callback(&protocol, on_service_line, NULL);
+    feed(&protocol, set, sizeof(set) - 1U);
+    CHECK(service_line_count == 1U && strcmp(service_line, "UTC,SET,2147483648,17") == 0);
+    {
+        static const uint8_t time_event[] = "TR,T,2024,2,29,23,59,59\r\n";
+        feed(&protocol, time_event, sizeof(time_event) - 1U);
+    }
+    CHECK(service_line_count == 1U);
     return true;
 }
 
@@ -187,7 +218,7 @@ static bool test_binding_commands(void) {
 }
 
 int main(void) {
-    if (!test_commands_and_fragments() || !test_binary_queue_and_overflow() ||
+    if (!test_commands_and_fragments() || !test_service_lines_are_opt_in_and_complete() || !test_binary_queue_and_overflow() ||
         !test_page_errors_and_bounded_queue() ||
         !test_persistence_discards_only_disposable_traffic() ||
         !test_binary_results_are_classified_without_queue_side_effects() ||

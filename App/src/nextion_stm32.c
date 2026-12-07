@@ -4,16 +4,54 @@
 #include "nextion_protocol.h"
 #include "nextion_snapshot_transfer.h"
 #include "microsecond_time.h"
+#include "utc_arm_trace.h"
 #include "usart.h"
 
 #include <stdio.h>
 #include <string.h>
 
 enum { TL_NEXTION_UPDATE_PERIOD_MS = 1000U, TL_NEXTION_ACK_TIMEOUT_MS = 500U };
+enum {
+    TL_NEXTION_MON_PAGE_ID = 1U,
+    TL_NEXTION_CLOCK_PAGE_ID = 4U,
+    TL_NEXTION_CLOCK_UPDATE_PERIOD_MS = 1000U
+};
 
 volatile TlNextionDiagnostics tl_nextion_diagnostics;
 
 static TlNextionProtocol protocol;
+typedef struct {
+    char state[16];
+    char info[40];
+    char nonce[16];
+    uint32_t remaining_seconds;
+    uint8_t step;
+    bool pending;
+} TlNextionUtcPresentation;
+static TlNextionUtcPresentation utc_presentation;
+typedef struct {
+    char datetime[32];
+    char trust[16];
+    char status[40];
+    uint16_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    bool calendar_valid;
+    uint32_t generation;
+    uint8_t step;
+    bool pending;
+} TlNextionClockPresentation;
+static TlNextionClockPresentation clock_presentation;
+typedef struct {
+    uint32_t acknowledgements;
+    uint32_t generation;
+    uint8_t state;
+    uint8_t step;
+    bool pending;
+} TlNextionGalileoskyPresentation;
+static TlNextionGalileoskyPresentation galileosky_presentation;
 static uint8_t rx_byte;
 static volatile bool rx_armed;
 static volatile bool tx_busy;
@@ -23,6 +61,8 @@ static uint8_t refresh_index;
 static uint8_t accepted_count = 10U;
 static uint8_t current_page;
 static uint32_t next_update_ms;
+static uint32_t next_clock_update_ms;
+static uint32_t next_galileosky_update_ms;
 static uint32_t tx_ack_deadline_ms;
 static uint32_t tx_sequence;
 static uint32_t current_tx_sequence;
@@ -53,6 +93,33 @@ static uint32_t persistence_ack_cancelled_baseline;
 static uint32_t persistence_mandatory_blocked_baseline;
 static uint32_t protocol_errors_observed;
 static uint32_t uart_irq_active_sequence;
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+static TlNextionServiceLineCallback service_line_callback;
+static void *service_line_context;
+static bool utc_trace_tx_inflight;
+
+static bool tl_nextion_utc_presentation_command(const TlNextionTxCommand *command) {
+    static const char *const setup_components[] = {
+        "clock.utcstate", "clock.utcinfo", "clock.utcnonce", "clock.utcleft"
+    };
+    if (command == NULL) return false;
+    for (uint8_t index = 0U;
+         index < (uint8_t)(sizeof(setup_components) / sizeof(setup_components[0])); ++index) {
+        size_t length = strlen(setup_components[index]);
+        if (command->length >= length && memcmp(command->data, setup_components[index], length) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void tl_nextion_service_line_bridge(const char *line, void *context) {
+    (void)context;
+    if (line != NULL && strcmp(line, "UTC,ARM") == 0) {
+        tl_utc_arm_trace_parser(HAL_GetTick());
+    }
+    if (service_line_callback != NULL) service_line_callback(line, service_line_context);
+}
+#endif
 
 static bool tl_nextion_time_reached(uint32_t now_ms, uint32_t deadline_ms) {
     return (int32_t)(now_ms - deadline_ms) >= 0;
@@ -203,6 +270,10 @@ static void tl_nextion_event(const TlNextionEvent *event, void *context) {
         }
         ++tl_nextion_diagnostics.link_recoveries;
         tl_nextion_diagnostics_ack_received(&tl_nextion_diagnostics);
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+        tl_utc_arm_trace_tx_ack(true, HAL_GetTick());
+        utc_trace_tx_inflight = false;
+#endif
         tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_ACK_RECEIVED,
                            tl_microseconds_now(), 0x01U, 0U);
         return;
@@ -366,6 +437,128 @@ static void tl_nextion_pump_snapshot(TlDs18b20Service *service, uint32_t now_ms)
     }
 }
 
+static void tl_nextion_pump_utc_presentation(void) {
+    char command[TL_NEXTION_TX_COMMAND_CAPACITY];
+    int length;
+    const char *component;
+    const char *text;
+    if (!utc_presentation.pending || protocol.tx_count >= TL_NEXTION_TX_CAPACITY) return;
+    if (utc_presentation.step == 0U) {
+        component = "clock.utcstate";
+        text = utc_presentation.state;
+        length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, text);
+    } else if (utc_presentation.step == 1U) {
+        component = "clock.utcinfo";
+        text = utc_presentation.info;
+        length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, text);
+    } else if (utc_presentation.step == 2U) {
+        component = "clock.utcnonce";
+        text = utc_presentation.nonce;
+        length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, text);
+    } else {
+        length = snprintf(command, sizeof(command), "clock.utcleft.val=%lu",
+                          (unsigned long)utc_presentation.remaining_seconds);
+    }
+    if (length <= 0 || (size_t)length >= sizeof(command)) {
+        utc_presentation.pending = false;
+        return;
+    }
+    if (!tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_OTHER)) return;
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    tl_utc_arm_trace_tx_queued(utc_presentation.step, (uint16_t)length, HAL_GetTick());
+#endif
+    ++utc_presentation.step;
+    if (utc_presentation.step >= 4U) utc_presentation.pending = false;
+}
+
+static void tl_nextion_pump_clock_presentation(void) {
+    char command[TL_NEXTION_TX_COMMAND_CAPACITY];
+    const char *component;
+    const char *text;
+    int length;
+    if (!clock_presentation.pending || protocol.tx_count >= TL_NEXTION_TX_CAPACITY) return;
+    if (clock_presentation.step == 0U) {
+        component = "clock.utcdatein";
+        text = clock_presentation.datetime;
+        length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, text);
+    } else if (clock_presentation.step == 1U) {
+        component = "clock.utctrustin";
+        text = clock_presentation.trust;
+        length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, text);
+    } else if (clock_presentation.step == 2U) {
+        component = "clock.utcstatusi";
+        text = clock_presentation.status;
+        length = snprintf(command, sizeof(command), "%s.txt=\"%s\"", component, text);
+    }
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    else if (clock_presentation.step == 3U) {
+        length = snprintf(command, sizeof(command), "clock.utcyearin.val=%u",
+                          (unsigned)clock_presentation.year);
+    } else if (clock_presentation.step == 4U) {
+        length = snprintf(command, sizeof(command), "clock.utcmonthin.val=%u",
+                          (unsigned)clock_presentation.month);
+    } else if (clock_presentation.step == 5U) {
+        length = snprintf(command, sizeof(command), "clock.utcdayin.val=%u",
+                          (unsigned)clock_presentation.day);
+    } else if (clock_presentation.step == 6U) {
+        length = snprintf(command, sizeof(command), "clock.utchourin.val=%u",
+                          (unsigned)clock_presentation.hour);
+    } else if (clock_presentation.step == 7U) {
+        length = snprintf(command, sizeof(command), "clock.utcminutein.val=%u",
+                          (unsigned)clock_presentation.minute);
+    } else if (clock_presentation.step == 8U) {
+        length = snprintf(command, sizeof(command), "clock.utcvalidin.val=%u",
+                          clock_presentation.calendar_valid ? 1U : 0U);
+    } else {
+        length = snprintf(command, sizeof(command), "clock.utcseq.val=%lu",
+                          (unsigned long)clock_presentation.generation);
+    }
+#else
+    else {
+        length = snprintf(command, sizeof(command), "clock.utcseq.val=%lu",
+                          (unsigned long)clock_presentation.generation);
+    }
+#endif
+    if (length <= 0 || (size_t)length >= sizeof(command)) {
+        clock_presentation.pending = false;
+        return;
+    }
+    if (!tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_PERIODIC)) return;
+    ++clock_presentation.step;
+    if (clock_presentation.step >=
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+        10U
+#else
+        4U
+#endif
+    ) clock_presentation.pending = false;
+}
+
+static void tl_nextion_pump_galileosky_presentation(void) {
+    char command[TL_NEXTION_TX_COMMAND_CAPACITY];
+    int length;
+    if (!galileosky_presentation.pending ||
+        current_page != TL_NEXTION_MON_PAGE_ID ||
+        protocol.tx_count >= TL_NEXTION_TX_CAPACITY) return;
+    if (galileosky_presentation.step == 0U) {
+        length = snprintf(command, sizeof(command), "mon.glinkin.val=%u",
+                          (unsigned)galileosky_presentation.state);
+    } else if (galileosky_presentation.step == 1U) {
+        length = snprintf(command, sizeof(command), "mon.gackin.val=%lu",
+                          (unsigned long)galileosky_presentation.acknowledgements);
+    } else {
+        length = snprintf(command, sizeof(command), "mon.glinkseq.val=%lu",
+                          (unsigned long)galileosky_presentation.generation);
+    }
+    if (length <= 0 || (size_t)length >= sizeof(command)) {
+        galileosky_presentation.pending = false;
+        return;
+    }
+    if (!tl_nextion_queue_text_class(&protocol, command, TL_NEXTION_TX_CLASS_PERIODIC)) return;
+    ++galileosky_presentation.step;
+    if (galileosky_presentation.step >= 3U) galileosky_presentation.pending = false;
+}
+
 static void tl_nextion_start_tx(uint32_t now_ms) {
     const TlNextionTxCommand *command = tl_nextion_current_tx(&protocol);
     HAL_StatusTypeDef result;
@@ -389,12 +582,23 @@ static void tl_nextion_start_tx(uint32_t now_ms) {
         ++tl_nextion_diagnostics.tx_commands;
         tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_TX_STARTED, timestamp_us, 0U,
                            command->kind);
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+        utc_trace_tx_inflight = tl_nextion_utc_presentation_command(command);
+        if (utc_trace_tx_inflight) {
+            tl_utc_arm_trace_tx_started(utc_presentation.step, command->length, now_ms);
+        }
+#endif
     } else if (result == HAL_BUSY) {
         ++tl_nextion_diagnostics.tx_retries;
     } else {
         ++tl_nextion_diagnostics.tx_errors;
         tl_nextion_diagnostics_hal_tx_start_error(&tl_nextion_diagnostics,
                                                   (uint8_t)result, tl_microseconds_now());
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+        if (tl_nextion_utc_presentation_command(command)) {
+            tl_utc_arm_trace_tx_start_error((uint8_t)result, now_ms);
+        }
+#endif
         tl_nextion_drop_current_tx(&protocol);
         if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) &&
             snapshot_transfer.waiting_ack) {
@@ -412,6 +616,9 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
     (void)service;
     tl_nextion_diagnostics_reset(&tl_nextion_diagnostics);
     tl_nextion_init(&protocol, tl_nextion_event, NULL);
+    memset(&utc_presentation, 0, sizeof(utc_presentation));
+    memset(&clock_presentation, 0, sizeof(clock_presentation));
+    memset(&galileosky_presentation, 0, sizeof(galileosky_presentation));
     rx_armed = false;
     tx_busy = false;
     refresh_active = false;
@@ -420,6 +627,8 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
     accepted_count = 10U;
     current_page = 0U;
     next_update_ms = now_ms;
+    next_clock_update_ms = now_ms;
+    next_galileosky_update_ms = now_ms;
     binding_service = binding;
     channel_model = channels;
     binding_reply_pending = false;
@@ -446,6 +655,9 @@ void tl_nextion_stm32_init(TlDs18b20Service *service, TlChannelService *binding,
     current_tx_completed_us = 0U;
     current_tx_ack_deadline_us = 0U;
     current_tx_kind = TL_NEXTION_TX_CLASS_OTHER;
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    utc_trace_tx_inflight = false;
+#endif
     tl_nextion_diagnostics.ack_capture_state = TL_NEXTION_ACK_CAPTURE_ARMED;
     tl_nextion_arm_rx();
 }
@@ -471,6 +683,10 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
         ++tl_nextion_diagnostics.tx_errors;
         tl_nextion_diagnostics_ack_timeout(&tl_nextion_diagnostics,
                                            tl_microseconds_now());
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+        tl_utc_arm_trace_tx_ack(false, now_ms);
+        utc_trace_tx_inflight = false;
+#endif
         if (tl_nextion_snapshot_transfer_active(&snapshot_transfer) && snapshot_transfer.waiting_ack) {
             tl_nextion_abort_snapshot(TL_NEXTION_SNAPSHOT_ABORT_ACK_TIMEOUT);
         } else if (binding_reply_pending && binding_reply_waiting_ack) {
@@ -500,6 +716,9 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
         tl_nextion_pump_binding_reply();
     }
     if (!tl_nextion_transport_paused()) tl_nextion_pump_channel_snapshot(service, now_ms);
+    if (!tl_nextion_transport_paused()) tl_nextion_pump_utc_presentation();
+    if (!tl_nextion_transport_paused()) tl_nextion_pump_clock_presentation();
+    if (!tl_nextion_transport_paused()) tl_nextion_pump_galileosky_presentation();
     if (!tl_nextion_transport_paused() ||
         (persistence_state == TL_NEXTION_PERSISTENCE_QUIESCING && binding_reply_pending &&
          !tl_nextion_ack_quarantined(&protocol))) {
@@ -507,10 +726,105 @@ void tl_nextion_stm32_poll(TlDs18b20Service *service, uint32_t now_ms) {
     }
 }
 
+void tl_nextion_stm32_set_service_line_callback(TlNextionServiceLineCallback callback,
+                                                void *context) {
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    service_line_callback = callback;
+    service_line_context = context;
+    tl_nextion_set_service_line_callback(&protocol, tl_nextion_service_line_bridge, NULL);
+#else
+    tl_nextion_set_service_line_callback(&protocol, callback, context);
+#endif
+}
+
+void tl_nextion_stm32_publish_utc_setup(const char *state, const char *info,
+                                        const char *nonce, uint32_t remaining_seconds) {
+    (void)snprintf(utc_presentation.state, sizeof(utc_presentation.state), "%s",
+                   state == NULL ? "UNTRUSTED" : state);
+    (void)snprintf(utc_presentation.info, sizeof(utc_presentation.info), "%s",
+                   info == NULL ? "" : info);
+    (void)snprintf(utc_presentation.nonce, sizeof(utc_presentation.nonce), "%s",
+                   nonce == NULL ? "" : nonce);
+    utc_presentation.remaining_seconds = remaining_seconds;
+    utc_presentation.step = 0U;
+    utc_presentation.pending = true;
+}
+
+static const char *tl_nextion_clock_trust_name(TlRtcTrustState state) {
+    switch (state) {
+    case TL_RTC_TRUST_TRUSTED: return "TRUSTED";
+    case TL_RTC_TRUST_VERIFYING: return "VERIFYING";
+    case TL_RTC_TRUST_UNTRUSTED: return "UNTRUSTED";
+    case TL_RTC_TRUST_FAULT: return "FAULT";
+    default: return "UNINITIALIZED";
+    }
+}
+
+static const char *tl_nextion_clock_status(TlRtcTrustState state, bool calendar_valid) {
+    if (!calendar_valid) return "RTC calendar unavailable";
+    switch (state) {
+    case TL_RTC_TRUST_TRUSTED: return "UTC trusted";
+    case TL_RTC_TRUST_VERIFYING: return "RTC verification in progress";
+    case TL_RTC_TRUST_UNTRUSTED: return "UTC is not trusted";
+    case TL_RTC_TRUST_FAULT: return "RTC fault";
+    default: return "RTC is not initialized";
+    }
+}
+
+void tl_nextion_stm32_publish_utc_clock(const TlRtcCalendar *calendar,
+                                        TlRtcTrustState trust_state,
+                                        bool calendar_valid, uint32_t now_ms) {
+    if ((current_page != TL_NEXTION_MON_PAGE_ID && current_page != TL_NEXTION_CLOCK_PAGE_ID) ||
+        clock_presentation.pending) return;
+    if (!tl_nextion_time_reached(now_ms, next_clock_update_ms)) return;
+    if (calendar_valid && calendar != NULL) {
+        (void)snprintf(clock_presentation.datetime, sizeof(clock_presentation.datetime),
+                       "%02u.%02u.%04u %02u:%02u:%02u UTC",
+                       (unsigned)calendar->day, (unsigned)calendar->month,
+                       (unsigned)calendar->year, (unsigned)calendar->hour,
+                       (unsigned)calendar->minute, (unsigned)calendar->second);
+    } else {
+        (void)snprintf(clock_presentation.datetime, sizeof(clock_presentation.datetime),
+                       "--.--.---- --:--:-- UTC");
+    }
+    (void)snprintf(clock_presentation.trust, sizeof(clock_presentation.trust), "%s",
+                   tl_nextion_clock_trust_name(trust_state));
+    (void)snprintf(clock_presentation.status, sizeof(clock_presentation.status), "%s",
+                   tl_nextion_clock_status(trust_state, calendar_valid));
+    clock_presentation.year = calendar_valid && calendar != NULL ? calendar->year : 0U;
+    clock_presentation.month = calendar_valid && calendar != NULL ? calendar->month : 0U;
+    clock_presentation.day = calendar_valid && calendar != NULL ? calendar->day : 0U;
+    clock_presentation.hour = calendar_valid && calendar != NULL ? calendar->hour : 0U;
+    clock_presentation.minute = calendar_valid && calendar != NULL ? calendar->minute : 0U;
+    clock_presentation.calendar_valid = calendar_valid;
+    ++clock_presentation.generation;
+    if (clock_presentation.generation == 0U) ++clock_presentation.generation;
+    clock_presentation.step = 0U;
+    clock_presentation.pending = true;
+    next_clock_update_ms = now_ms + TL_NEXTION_CLOCK_UPDATE_PERIOD_MS;
+}
+
+void tl_nextion_stm32_publish_galileosky_status(
+    const TlGalileoskyDeliveryLinkStatus *status, uint32_t now_ms) {
+    if (status == NULL || current_page != TL_NEXTION_MON_PAGE_ID ||
+        galileosky_presentation.pending ||
+        !tl_nextion_time_reached(now_ms, next_galileosky_update_ms)) return;
+    galileosky_presentation.state = (uint8_t)status->state;
+    galileosky_presentation.acknowledgements = status->ack_received;
+    ++galileosky_presentation.generation;
+    if (galileosky_presentation.generation == 0U) ++galileosky_presentation.generation;
+    galileosky_presentation.step = 0U;
+    galileosky_presentation.pending = true;
+    next_galileosky_update_ms = now_ms + TL_NEXTION_UPDATE_PERIOD_MS;
+}
+
 void tl_nextion_stm32_rx_complete(void) {
     uint32_t timestamp_us = tl_microseconds_now();
     rx_armed = false;
     tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_RX_BYTE, timestamp_us, rx_byte, 0U);
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    tl_utc_arm_trace_rx_byte(rx_byte, HAL_GetTick());
+#endif
     tl_nextion_rx_isr(&protocol, rx_byte);
     tl_nextion_arm_rx();
 }
@@ -518,6 +832,9 @@ void tl_nextion_stm32_rx_complete(void) {
 void tl_nextion_stm32_tx_complete(void) {
     current_tx_completed_us = tl_microseconds_now();
     tx_busy = false;
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    if (utc_trace_tx_inflight) tl_utc_arm_trace_tx_completed(HAL_GetTick());
+#endif
     tl_nextion_capture(TL_NEXTION_ACK_CAPTURE_TX_COMPLETED,
                        current_tx_completed_us, 0U, 0U);
     persistence_tx_last_complete_ms = HAL_GetTick();

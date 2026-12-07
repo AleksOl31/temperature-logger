@@ -8,6 +8,14 @@
 
 static uint32_t now_ms;
 static TlDs18b20Service service;
+static struct {
+    uint32_t ready_ms;
+    uint8_t conversion_complete_count;
+    uint8_t read_count;
+    uint8_t successful_reads;
+    uint8_t finished_count;
+    bool finished_conversion;
+} cycle_trace;
 
 static TlDs18b20Rom make_rom(uint32_t serial) {
     TlDs18b20Rom rom = {{0}};
@@ -58,6 +66,45 @@ static bool test_timeout(void) { TlDs18b20Rom r=make_rom(8); TlDs18b20Diagnostic
 static bool test_wrap(void) { TlDs18b20Rom r=make_rom(9); TlOneWireBus b; now_ms=UINT32_MAX-200U; tl_onewire_fake_reset(); b=tl_onewire_fake_bus(); CHECK(tl_onewire_fake_add(&r,400)); CHECK(tl_ds18b20_init(&service,&b,NULL,now_ms)); CHECK(until_discovery(1)); CHECK(until_valid(&r,2500)); return true; }
 static bool test_reconnect(void) { TlDs18b20Rom r=make_rom(10); TlDs18b20Device d; CHECK(begin()); CHECK(tl_onewire_fake_add(&r,400)); CHECK(until_valid(&r,2500)); CHECK(tl_onewire_fake_set_connected(&r,false)); tl_ds18b20_request_discovery(&service); CHECK(until_discovery(2)); CHECK(tl_ds18b20_find_device(&service,&r,&d)&&!d.present); CHECK(tl_onewire_fake_set_connected(&r,true)); tl_ds18b20_request_discovery(&service); CHECK(until_discovery(3)); CHECK(until_valid(&r,2500)); return true; }
 static bool test_no_overlap(void) { TlDs18b20Rom r=make_rom(11); CHECK(begin()); CHECK(tl_onewire_fake_add(&r,400)); CHECK(until_discovery(1)); for(uint32_t n=0;n<60;++n) poll_once(); CHECK(tl_onewire_fake_convert_count()==1U); return true; }
+static void cycle_conversion_ready(void *context, uint32_t ready_ms) {
+    (void)context;
+    cycle_trace.ready_ms = ready_ms;
+    ++cycle_trace.conversion_complete_count;
+}
+static void cycle_device_read(void *context, const TlDs18b20Rom *rom, bool success) {
+    (void)context;
+    (void)rom;
+    ++cycle_trace.read_count;
+    if (success) ++cycle_trace.successful_reads;
+}
+static void cycle_finished(void *context, bool conversion_completed) {
+    (void)context;
+    ++cycle_trace.finished_count;
+    cycle_trace.finished_conversion = conversion_completed;
+}
+static bool test_common_conversion_cycle_timestamp(void) {
+    TlDs18b20Rom first = make_rom(30U), second = make_rom(31U);
+    TlDs18b20Device first_device, second_device;
+
+    CHECK(begin());
+    memset(&cycle_trace, 0, sizeof(cycle_trace));
+    CHECK(tl_onewire_fake_add(&first, 400));
+    CHECK(tl_onewire_fake_add(&second, 384));
+    tl_ds18b20_set_cycle_callbacks(&service, cycle_conversion_ready,
+                                   cycle_device_read, cycle_finished, NULL);
+    for (uint32_t n = 0U; n < 4000U && cycle_trace.finished_count == 0U; ++n) {
+        poll_once();
+    }
+    CHECK(cycle_trace.conversion_complete_count == 1U);
+    CHECK(cycle_trace.read_count == 2U && cycle_trace.successful_reads == 2U);
+    CHECK(cycle_trace.finished_count == 1U && cycle_trace.finished_conversion);
+    CHECK(tl_ds18b20_find_device(&service, &first, &first_device));
+    CHECK(tl_ds18b20_find_device(&service, &second, &second_device));
+    CHECK(first_device.measurement_valid && second_device.measurement_valid);
+    CHECK(first_device.measurement_timestamp_ms == cycle_trace.ready_ms);
+    CHECK(second_device.measurement_timestamp_ms == cycle_trace.ready_ms);
+    return true;
+}
 static bool test_persistence_pause(void) {
     TlDs18b20Rom r = make_rom(18U); TlDs18b20Device before, after;
     TlDs18b20Diagnostics diagnostics;
@@ -262,4 +309,4 @@ static bool test_diagnostic_reset_request(void) {
 }
 
 typedef bool (*Test)(void); typedef struct { const char *name; Test run; } Case;
-int main(void) { static const Case cases[]={ {"crc",test_crc},{"bad rom crc",test_bad_rom_crc},{"one",test_one},{"many",test_many},{"ten",test_ten},{"eleven",test_eleven},{"none",test_none},{"presence",test_presence_error},{"scratchpad crc",test_scratch_crc},{"decode",test_decode},{"bounds",test_bounds},{"initial 85",test_85},{"timeout",test_timeout},{"wrap",test_wrap},{"reconnect",test_reconnect},{"no overlap",test_no_overlap},{"persistence pause",test_persistence_pause},{"timestamp",test_timestamp},{"cycle statistics",test_cycle_statistics},{"temperature extrema",test_temperature_extrema},{"diagnostic reset request",test_diagnostic_reset_request} }; for(uint8_t n=0;n<sizeof(cases)/sizeof(cases[0]);++n){ if(!cases[n].run()){printf("FAIL %s\n",cases[n].name);return 1;} printf("PASS %s\n",cases[n].name);} return 0; }
+int main(void) { static const Case cases[]={ {"crc",test_crc},{"bad rom crc",test_bad_rom_crc},{"one",test_one},{"many",test_many},{"ten",test_ten},{"eleven",test_eleven},{"none",test_none},{"presence",test_presence_error},{"scratchpad crc",test_scratch_crc},{"decode",test_decode},{"bounds",test_bounds},{"initial 85",test_85},{"timeout",test_timeout},{"wrap",test_wrap},{"reconnect",test_reconnect},{"no overlap",test_no_overlap},{"common conversion timestamp",test_common_conversion_cycle_timestamp},{"persistence pause",test_persistence_pause},{"timestamp",test_timestamp},{"cycle statistics",test_cycle_statistics},{"temperature extrema",test_temperature_extrema},{"diagnostic reset request",test_diagnostic_reset_request} }; for(uint8_t n=0;n<sizeof(cases)/sizeof(cases[0]);++n){ if(!cases[n].run()){printf("FAIL %s\n",cases[n].name);return 1;} printf("PASS %s\n",cases[n].name);} return 0; }

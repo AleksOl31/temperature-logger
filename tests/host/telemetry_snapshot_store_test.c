@@ -1,4 +1,5 @@
 #include "channel_model.h"
+#include "measurement_cycle.h"
 #include "telemetry_snapshot_store.h"
 
 #include <assert.h>
@@ -39,6 +40,9 @@ int main(void) {
     TlDs18b20Rom replacement_rom = make_rom(2U);
     const TlTelemetrySnapshot *snapshot;
     TlChannelModel before;
+    TlMeasurementCycle cycle;
+    TlTelemetrySnapshotStore cycle_store;
+    TlMeasurementCycleMetadata cycle_metadata;
 
     tl_channel_model_init(&model);
     tl_telemetry_snapshot_store_init(&store);
@@ -114,6 +118,43 @@ int main(void) {
     assert(tl_channel_apply_draft(&model) == TL_CHANNEL_RESULT_OK);
     assert(tl_telemetry_snapshot_store_update(&store, &model, 6250U));
     assert(tl_telemetry_snapshot_store_snapshot(&store)->channels[0].valid);
+
+    /* Integration route: a model value is publishable only if it belongs to
+       the completed shared Convert T cycle.  The separate metadata preserves
+       the public TlTelemetrySnapshot ABI for a future packet builder. */
+    tl_measurement_cycle_init(&cycle);
+    tl_telemetry_snapshot_store_init(&cycle_store);
+    set_measurement(&model, 0U, true, true, 4321, 7000U, TL_DS18B20_STATUS_OK);
+    assert(tl_measurement_cycle_begin_conversion(&cycle, 6251U));
+    assert(tl_measurement_cycle_conversion_complete(
+        &cycle, 7000U, TL_RTC_TRUST_TRUSTED, true, UINT32_C(2208988800), 41U));
+    assert(tl_measurement_cycle_record_read(&cycle, 0U, true));
+    assert(tl_measurement_cycle_finish(&cycle));
+    assert(tl_telemetry_snapshot_store_update_cycle(&cycle_store, &model, &cycle, 7050U));
+    snapshot = tl_telemetry_snapshot_store_snapshot(&cycle_store);
+    assert(snapshot != NULL && snapshot->channels[0].valid &&
+           snapshot->channels[0].measurement_timestamp_ms == 7000U &&
+           snapshot->channels[0].temperature_x100 == 4321);
+    assert(tl_telemetry_snapshot_store_measurement_copy(&cycle_store, &cycle_metadata));
+    assert(cycle_metadata.utc_valid && cycle_metadata.utc_trusted &&
+           cycle_metadata.utc_seconds == UINT32_C(2208988800) &&
+           cycle_metadata.utc_anchor_generation == 41U);
+
+    /* A retained reading from the prior cycle is not relabelled with the new
+       timestamp when this cycle's ROM read fails. */
+    assert(tl_measurement_cycle_begin_conversion(&cycle, 7250U));
+    assert(tl_measurement_cycle_conversion_complete(
+        &cycle, 8000U, TL_RTC_TRUST_UNTRUSTED, false, 0U, 0U));
+    assert(tl_measurement_cycle_record_read(&cycle, 0U, false));
+    assert(tl_measurement_cycle_finish(&cycle));
+    assert(tl_telemetry_snapshot_store_update_cycle(&cycle_store, &model, &cycle, 8000U));
+    snapshot = tl_telemetry_snapshot_store_snapshot(&cycle_store);
+    assert(snapshot != NULL && !snapshot->channels[0].valid &&
+           !snapshot->channels[0].fresh &&
+           snapshot->channels[0].measurement_timestamp_ms == 0U);
+    assert(tl_telemetry_snapshot_store_measurement_copy(&cycle_store, &cycle_metadata));
+    assert(!cycle_metadata.utc_valid &&
+           cycle_metadata.trust_state == TL_RTC_TRUST_UNTRUSTED);
 
     before = model;
     assert(!tl_telemetry_snapshot_store_update(&store, &model, 6251U));

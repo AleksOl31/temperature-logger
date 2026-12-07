@@ -327,10 +327,15 @@ static TlDs18b20Status tl_ds18b20_read_temperature(TlDs18b20Service *service,
         return TL_DS18B20_STATUS_OUT_OF_RANGE;
     }
     device->temperature_x100 = temperature_x100;
-    device->measurement_timestamp_ms = now_ms;
+    /* All ROMs in a common SKIP ROM conversion receive the same timestamp:
+       first foreground confirmation that Convert T was ready, not read time. */
+    device->measurement_timestamp_ms = service->conversion_completed
+                                           ? service->cycle_measurement_timestamp_ms
+                                           : now_ms;
     device->measurement_valid = true;
     device->has_valid_measurement = true;
-    tl_ds18b20_update_temperature_statistics(device, temperature_x100, now_ms);
+    tl_ds18b20_update_temperature_statistics(device, temperature_x100,
+                                             device->measurement_timestamp_ms);
     return TL_DS18B20_STATUS_OK;
 }
 
@@ -360,6 +365,7 @@ static void tl_ds18b20_start_conversion(TlDs18b20Service *service,
     service->conversion_started_ms = now_ms;
     service->conversion_ready_ms = now_ms + service->config.conversion_time_ms;
     service->cycle_had_error = false;
+    service->conversion_completed = false;
     ++service->diagnostics.measurement_cycles_started;
     if (service->cycle_started != NULL) {
         service->cycle_started(service->cycle_started_context, now_ms);
@@ -386,6 +392,9 @@ static void tl_ds18b20_finish_reading(TlDs18b20Service *service, uint32_t now_ms
     }
     if (service->cycle_had_error) {
         ++service->diagnostics.measurement_cycles_failed;
+    }
+    if (service->cycle_finished != NULL) {
+        service->cycle_finished(service->cycle_context, service->conversion_completed);
     }
     service->state = TL_DS18B20_IDLE;
     service->next_sample_ms = service->conversion_started_ms + service->config.sample_period_ms;
@@ -415,6 +424,10 @@ static void tl_ds18b20_process_reading(TlDs18b20Service *service,
     device->status = status;
     if (status != TL_DS18B20_STATUS_OK) {
         service->cycle_had_error = true;
+    }
+    if (service->device_read != NULL) {
+        service->device_read(service->cycle_context, &device->rom,
+                             status == TL_DS18B20_STATUS_OK);
     }
     ++service->read_slot;
 }
@@ -470,6 +483,11 @@ void tl_ds18b20_poll(TlDs18b20Service *service, uint32_t now_ms) {
             service->cycle_had_error = true;
             tl_ds18b20_finish_reading(service, now_ms);
         } else if (tl_ds18b20_time_reached(now_ms, service->conversion_ready_ms)) {
+            service->cycle_measurement_timestamp_ms = now_ms;
+            service->conversion_completed = true;
+            if (service->conversion_complete != NULL) {
+                service->conversion_complete(service->cycle_context, now_ms);
+            }
             service->read_slot = 0U;
             service->state = TL_DS18B20_READING;
         }
@@ -554,6 +572,18 @@ void tl_ds18b20_set_cycle_started_callback(
         service->cycle_started = callback;
         service->cycle_started_context = context;
     }
+}
+
+void tl_ds18b20_set_cycle_callbacks(TlDs18b20Service *service,
+                                    TlDs18b20ConversionCompleteCallback conversion_complete,
+                                    TlDs18b20DeviceReadCallback device_read,
+                                    TlDs18b20CycleFinishedCallback cycle_finished,
+                                    void *context) {
+    if (service == NULL) return;
+    service->conversion_complete = conversion_complete;
+    service->device_read = device_read;
+    service->cycle_finished = cycle_finished;
+    service->cycle_context = context;
 }
 
 void tl_ds18b20_stop(TlDs18b20Service *service) {

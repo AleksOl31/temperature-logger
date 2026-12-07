@@ -1,6 +1,8 @@
 #include "app.h"
 
 #include "ds18b20.h"
+#include "device_identity.h"
+#include "galileosky_delivery.h"
 #include "poll_indicator.h"
 #include "nextion_stm32.h"
 #include "channel_model.h"
@@ -10,8 +12,13 @@
 #include "flash_diagnostic.h"
 #include "microsecond_time.h"
 #include "telemetry_snapshot_store.h"
+#include "measurement_cycle.h"
+#include "utc_runtime.h"
+#include "utc_setup_session.h"
+#include "utc_arm_trace.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 volatile uint32_t tl_diag_reset_request;
@@ -42,6 +49,10 @@ void tl_app_process_diagnostic_requests(TlDs18b20Service *service) {
 #include "main.h"
 #include "onewire_stm32.h"
 #include "rs485_stm32.h"
+#include "rtc_stm32.h"
+#if TL_ENABLE_RTC_BOOTSTRAP_COMMISSIONING
+#include "rtc_commissioning.h"
+#endif
 #if TL_ENABLE_RS485_H2_TEST_MODE
 #include "rs485_h2_test.h"
 #endif
@@ -49,6 +60,180 @@ void tl_app_process_diagnostic_requests(TlDs18b20Service *service) {
 static TlDs18b20Service ds18b20_service;
 static TlChannelModel channel_model;
 static TlTelemetrySnapshotStore telemetry_snapshot_store;
+static TlMeasurementCycle measurement_cycle;
+#if TL_ENABLE_GALILEOSKY_TX
+static TlGalileoskyDelivery galileosky_delivery;
+/* Read-only RAM snapshot for a later GDB inspection; it never commands UART,
+ * RTC, Flash or the packet service. */
+volatile TlGalileoskyDeliveryDiagnostics tl_galileosky_delivery_diag_snapshot;
+#endif
+#if !TL_ENABLE_UTC_SETUP_COMMISSIONING
+static TlRtcAdapter utc_rtc_adapter;
+static TlUtcRuntime utc_runtime;
+
+static uint32_t tl_app_utc_monotonic_now(void *context) {
+    (void)context;
+    return HAL_GetTick();
+}
+#endif
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+static TlRtcAdapter utc_setup_rtc_adapter;
+static TlUtcSetupSession utc_setup_session;
+static TlRtcTrustState utc_setup_last_trust;
+volatile uint32_t tl_utc_setup_diag_version;
+volatile uint32_t tl_utc_setup_diag_attempt;
+volatile uint32_t tl_utc_setup_diag_step;
+volatile uint32_t tl_utc_setup_diag_result;
+volatile uint32_t tl_utc_setup_diag_pwr_clock_enabled;
+volatile uint32_t tl_utc_setup_diag_dbp_before;
+volatile uint32_t tl_utc_setup_diag_dbp_after;
+volatile uint32_t tl_utc_setup_diag_dbp_ready;
+volatile uint32_t tl_utc_setup_diag_expected_value;
+volatile uint32_t tl_utc_setup_diag_observed_value;
+volatile uint32_t tl_utc_setup_diag_last_successful_step;
+
+static uint32_t tl_app_utc_monotonic_now(void *context) {
+    (void)context;
+    return HAL_GetTick();
+}
+
+static const char *tl_app_utc_trust_name(TlRtcTrustState state) {
+    switch (state) {
+    case TL_RTC_TRUST_VERIFYING: return "VERIFYING";
+    case TL_RTC_TRUST_TRUSTED: return "TRUSTED";
+    case TL_RTC_TRUST_FAULT: return "FAULT";
+    case TL_RTC_TRUST_UNTRUSTED:
+    case TL_RTC_TRUST_UNINITIALIZED:
+    default: return "UNTRUSTED";
+    }
+}
+
+static const char *tl_app_utc_trust_status(TlRtcTrustState state) {
+    switch (state) {
+    case TL_RTC_TRUST_VERIFYING: return "RTC verification pending";
+    case TL_RTC_TRUST_TRUSTED: return "UTC trusted";
+    case TL_RTC_TRUST_FAULT: return "RTC trust fault";
+    case TL_RTC_TRUST_UNTRUSTED:
+    case TL_RTC_TRUST_UNINITIALIZED:
+    default: return "RTC untrusted";
+    }
+}
+
+static const char *tl_app_utc_setup_status_name(TlRtcAdapterStatus status) {
+    switch (status) {
+    case TL_RTC_ADAPTER_OK: return "RTC written";
+    case TL_RTC_ADAPTER_DBP_NOT_READY: return "DBP not ready";
+    case TL_RTC_ADAPTER_BKP1_WRITE_FAILED: return "BKP1 write failed";
+    case TL_RTC_ADAPTER_BKP1_READBACK_FAILED: return "BKP1 readback failed";
+    case TL_RTC_ADAPTER_BKP1_READBACK_MISMATCH: return "BKP1 readback mismatch";
+    case TL_RTC_ADAPTER_BKP2_WRITE_FAILED: return "BKP2 write failed";
+    case TL_RTC_ADAPTER_BKP2_READBACK_FAILED: return "BKP2 readback failed";
+    case TL_RTC_ADAPTER_BKP2_READBACK_MISMATCH: return "BKP2 readback mismatch";
+    case TL_RTC_ADAPTER_BKP0_INVALIDATE_WRITE_FAILED: return "BKP0 clear failed";
+    case TL_RTC_ADAPTER_BKP0_INVALIDATE_READBACK_FAILED: return "BKP0 clear read failed";
+    case TL_RTC_ADAPTER_BKP0_INVALIDATE_READBACK_MISMATCH: return "BKP0 clear mismatch";
+    case TL_RTC_ADAPTER_BKP0_WRITE_FAILED: return "BKP0 commit failed";
+    case TL_RTC_ADAPTER_BKP0_READBACK_FAILED: return "BKP0 readback failed";
+    case TL_RTC_ADAPTER_BKP0_READBACK_MISMATCH: return "BKP0 readback mismatch";
+    case TL_RTC_ADAPTER_CALENDAR_WRITE_FAILED: return "RTC calendar failed";
+    case TL_RTC_ADAPTER_CALENDAR_VERIFY_FAILED: return "RTC verify failed";
+    case TL_RTC_ADAPTER_NOT_AUTHORIZED: return "SET not authorized";
+    default: return "RTC setup failed";
+    }
+}
+
+static void tl_app_utc_publish_setup_diagnostics(void) {
+    TlRtcSetupDiagnostics diagnostics;
+
+    tl_rtc_adapter_get_last_setup_diagnostics(&utc_setup_rtc_adapter, &diagnostics);
+    tl_utc_setup_diag_version = diagnostics.version;
+    tl_utc_setup_diag_attempt = diagnostics.attempt;
+    tl_utc_setup_diag_step = diagnostics.step;
+    tl_utc_setup_diag_result = diagnostics.result;
+    tl_utc_setup_diag_pwr_clock_enabled = diagnostics.pwr_clock_enabled;
+    tl_utc_setup_diag_dbp_before = diagnostics.dbp_before;
+    tl_utc_setup_diag_dbp_after = diagnostics.dbp_after;
+    tl_utc_setup_diag_dbp_ready = diagnostics.dbp_ready;
+    tl_utc_setup_diag_expected_value = diagnostics.expected_value;
+    tl_utc_setup_diag_observed_value = diagnostics.observed_value;
+    tl_utc_setup_diag_last_successful_step = diagnostics.last_successful_step;
+}
+
+static void tl_app_utc_setup_line(const char *line, void *context) {
+    TlUtcSetupSessionReply reply;
+    char nonce[16];
+    const char *state;
+    const char *info = "Rejected";
+    (void)context;
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    if (line != NULL && strcmp(line, "UTC,ARM") == 0) {
+        tl_utc_arm_trace_dispatch(HAL_GetTick());
+    }
+#endif
+    tl_utc_setup_session_handle(&utc_setup_session, line, &reply);
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    if (line != NULL && strcmp(line, "UTC,ARM") == 0) {
+        tl_utc_arm_trace_session((uint8_t)reply.command.code, reply.command.nonce,
+                                 HAL_GetTick());
+    }
+#endif
+    state = tl_app_utc_trust_name(reply.time.trust_state);
+    nonce[0] = '\0';
+    if (reply.command.code == TL_UTC_SERVICE_REPLY_ARMED) {
+        (void)snprintf(nonce, sizeof(nonce), "%lu", (unsigned long)reply.command.nonce);
+        state = "ARMED";
+        info = "Confirm UTC";
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_SET_AUTHORIZED) {
+        tl_app_utc_publish_setup_diagnostics();
+        if (reply.setup_status == TL_RTC_ADAPTER_OK) {
+            state = "VERIFYING";
+            info = tl_app_utc_setup_status_name(reply.setup_status);
+        } else {
+            info = tl_app_utc_setup_status_name(reply.setup_status);
+        }
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_EXPIRED) {
+        info = "Authorization expired";
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_TIMESTAMP_INVALID) {
+        info = "UTC out of range";
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_CALENDAR_INVALID) {
+        info = "Invalid UTC calendar";
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_NONCE_MISMATCH) {
+        info = "Nonce mismatch";
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_NOT_ARMED) {
+        info = "Request authorization";
+    } else if (reply.command.code == TL_UTC_SERVICE_REPLY_SYNTAX_ERROR) {
+        info = "Invalid command";
+    }
+    tl_nextion_stm32_publish_utc_setup(
+        state, info, nonce, reply.authorization_remaining_ms / 1000U);
+}
+#endif
+#if TL_ENABLE_RTC_BOOTSTRAP_COMMISSIONING
+static TlRtcAdapter commissioning_rtc_adapter;
+static TlRtcCommissioning rtc_commissioning;
+
+static TlRtcAdapterStatus tl_app_execute_rtc_commissioning(
+    TlRtcCommissioning *commissioning, void *context) {
+    TlRtcAdapter *adapter = context;
+    TlRtcAdapterStatus status;
+    if (commissioning == NULL || adapter == NULL) return TL_RTC_ADAPTER_INVALID_ARGUMENT;
+    commissioning->initial_bdcr_valid =
+        adapter->ops.read_bdcr(adapter->ops.context, &commissioning->initial_bdcr);
+    status = tl_rtc_adapter_bootstrap(adapter, true);
+    commissioning->final_bdcr_valid =
+        adapter->ops.read_bdcr(adapter->ops.context, &commissioning->final_bdcr);
+    commissioning->lse_ready_after_attempt = commissioning->final_bdcr_valid &&
+                                               commissioning->final_bdcr.lse_ready;
+    commissioning->prescalers_configured = status == TL_RTC_ADAPTER_OK;
+    return status;
+}
+
+static bool tl_app_user_button_pressed(void) {
+    const bool pc13_is_high =
+        HAL_GPIO_ReadPin(USER_BUTTON_GPIO_Port, USER_BUTTON_Pin) == GPIO_PIN_SET;
+    return tl_rtc_commissioning_pressed_from_pc13_level(pc13_is_high);
+}
+#endif
 #if TL_ENABLE_RS485_TEST_MODE
 static uint8_t rs485_test_medium[32];
 static uint8_t rs485_test_maximum[TL_RS485_TX_MAX_BYTES];
@@ -70,6 +255,102 @@ static bool normal_commit_armed;
 static uint32_t normal_commit_pending_started_ms;
 static bool normal_commit_reply_pending;
 static TlBindingReply normal_commit_reply;
+
+/* This is presentation only: the observable runtime owns the snapshot and
+ * this bridge neither initializes the backup domain nor invokes SET. */
+static void tl_app_publish_utc_clock(void) {
+    TlUtcRuntimeDiagnostics diagnostics;
+    bool calendar_valid;
+#if !TL_ENABLE_UTC_SETUP_COMMISSIONING
+    tl_utc_runtime_get_diagnostics(&utc_runtime, &diagnostics);
+#else
+    tl_utc_setup_session_get_diagnostics(&utc_setup_session, &diagnostics);
+#endif
+    calendar_valid = diagnostics.initialized &&
+                     diagnostics.time.adapter_status == TL_RTC_ADAPTER_OK &&
+                     tl_rtc_calendar_is_valid(&diagnostics.time.calendar);
+    tl_nextion_stm32_publish_utc_clock(&diagnostics.time.calendar,
+                                       diagnostics.time.trust_state,
+                                       calendar_valid, HAL_GetTick());
+}
+
+/* A common Convert T serves all ROM reads in this cycle.  The timestamp is
+ * the first foreground observation of conversion readiness, rather than a
+ * hardware edge or an individual ROM-read time. */
+static TlUtcTimeService *tl_app_measurement_time_service(void) {
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    return &utc_setup_session.runtime.service;
+#else
+    return &utc_runtime.service;
+#endif
+}
+
+static void tl_app_measurement_cycle_started(void *context, uint32_t now_ms) {
+    (void)context;
+    tl_poll_indicator_cycle_started(&poll_indicator, now_ms);
+    (void)tl_measurement_cycle_begin_conversion(&measurement_cycle, now_ms);
+}
+
+static void tl_app_measurement_conversion_complete(void *context, uint32_t now_ms) {
+    TlUtcTimeService *time = tl_app_measurement_time_service();
+    TlRtcTrustState trust_state = TL_RTC_TRUST_UNINITIALIZED;
+    uint32_t utc_seconds = 0U;
+    uint32_t generation = 0U;
+    bool utc_valid = false;
+
+    (void)context;
+    if (time != NULL) {
+        trust_state = time->trust.state;
+        if (trust_state == TL_RTC_TRUST_TRUSTED &&
+            tl_utc_time_service_lookup(time, now_ms, &utc_seconds)) {
+            utc_valid = true;
+            generation = time->anchor.generation;
+        }
+    }
+    (void)tl_measurement_cycle_conversion_complete(&measurement_cycle, now_ms,
+                                                   trust_state, utc_valid,
+                                                   utc_seconds, generation);
+}
+
+static void tl_app_measurement_device_read(void *context, const TlDs18b20Rom *rom,
+                                           bool success) {
+    (void)context;
+    if (rom == NULL) return;
+    for (uint8_t channel = 0U; channel < TL_LOGICAL_CHANNEL_COUNT; ++channel) {
+        const TlChannelConfiguration *configuration = &channel_model.committed[channel];
+        if (configuration->assigned &&
+            memcmp(configuration->rom.bytes, rom->bytes, TL_DS18B20_ROM_SIZE) == 0) {
+            (void)tl_measurement_cycle_record_read(&measurement_cycle, channel, success);
+        }
+    }
+}
+
+static void tl_app_measurement_cycle_finished(void *context,
+                                              bool conversion_completed) {
+    (void)context;
+    if (conversion_completed) {
+        if (tl_measurement_cycle_finish(&measurement_cycle)) {
+#if TL_ENABLE_GALILEOSKY_TX
+            TlTelemetrySnapshot snapshot;
+            const TlMeasurementCycleMetadata *metadata =
+                tl_measurement_cycle_completed_metadata(&measurement_cycle);
+            const char *imei = tl_device_identity_get();
+
+            /* This callback is after the final ROM read.  Capturing here
+             * prevents a prior-cycle value or a later UI refresh from being
+             * associated with this cycle's immutable UTC metadata. */
+            tl_telemetry_snapshot_capture_cycle(&snapshot, &channel_model,
+                                                &measurement_cycle, HAL_GetTick());
+            if (metadata != NULL) {
+                (void)tl_galileosky_delivery_submit(&galileosky_delivery,
+                                                     &snapshot, metadata, imei);
+            }
+#endif
+        }
+    } else {
+        tl_measurement_cycle_abort(&measurement_cycle);
+    }
+}
 #if TL_ENABLE_FLASH_DIAGNOSTICS
 static TlConfigJournalTiming config_journal_timing;
 static uint32_t flash_diagnostic_pending_started_ms;
@@ -886,6 +1167,10 @@ static void tl_app_set_poll_led(void *context, bool on) {
 void tl_app_init(void) {
 #ifdef TL_TARGET_STM32
     TlOneWireBus bus = tl_onewire_stm32_bus();
+    /* Identity failure only disables a future Galileosky sender.  It neither
+       touches CFG1 nor prevents DS18B20, Nextion or the RS-485 receiver from
+       starting. */
+    (void)tl_device_identity_init();
     tl_poll_indicator_init(&poll_indicator, TL_ENABLE_NUCLEO_LD2 != 0,
                            tl_app_set_poll_led, NULL);
     tl_channel_model_init(&channel_model);
@@ -923,19 +1208,59 @@ void tl_app_init(void) {
         tl_channel_service_set_persistence(&channel_service, &persistence);
     }
     (void)tl_ds18b20_init(&ds18b20_service, &bus, NULL, HAL_GetTick());
+    tl_measurement_cycle_init(&measurement_cycle);
     tl_ds18b20_set_cycle_started_callback(&ds18b20_service,
-                                          tl_poll_indicator_cycle_started,
-                                          &poll_indicator);
+                                          tl_app_measurement_cycle_started, NULL);
+    tl_ds18b20_set_cycle_callbacks(&ds18b20_service,
+                                   tl_app_measurement_conversion_complete,
+                                   tl_app_measurement_device_read,
+                                   tl_app_measurement_cycle_finished, NULL);
     /* Capture only after committed CFG1 has been restored and the DS18B20
        service exists.  No first measurement is required: channels correctly
        begin as invalid until the first successful read. */
     tl_telemetry_snapshot_store_init(&telemetry_snapshot_store);
-    (void)tl_telemetry_snapshot_store_update(&telemetry_snapshot_store,
-                                              &channel_model, HAL_GetTick());
+    (void)tl_telemetry_snapshot_store_update_cycle(&telemetry_snapshot_store,
+                                                    &channel_model,
+                                                    &measurement_cycle, HAL_GetTick());
     tl_nextion_stm32_init(&ds18b20_service, &channel_service, &channel_model, HAL_GetTick());
     /* No frame is enqueued here: USART6 remains a passive receiver until a
        future protocol layer explicitly submits bytes. */
     tl_rs485_stm32_init(tl_microseconds_now());
+#if TL_ENABLE_GALILEOSKY_TX
+    tl_galileosky_delivery_init(&galileosky_delivery, tl_rs485_stm32_transport());
+    memset((void *)&tl_galileosky_delivery_diag_snapshot, 0,
+           sizeof(tl_galileosky_delivery_diag_snapshot));
+#endif
+#if !TL_ENABLE_UTC_SETUP_COMMISSIONING
+    /* This experimental route is strictly observational.  In particular, it
+       never calls adapter initialize/set_utc, so RC-F4 calendar and BKP
+       values survive untouched and a failure cannot hold up sensor startup. */
+    if (tl_rtc_stm32_make_observer_adapter(&utc_rtc_adapter)) {
+        tl_utc_runtime_init(&utc_runtime, &utc_rtc_adapter,
+                            tl_app_utc_monotonic_now, NULL);
+    }
+#endif
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    /* This adapter is created at boot but remains read-only until a complete
+       UTC,ARM / UTC,SET nonce transaction reaches foreground code. */
+    if (tl_rtc_stm32_make_adapter(&utc_setup_rtc_adapter)) {
+        tl_utc_setup_session_init(&utc_setup_session, &utc_setup_rtc_adapter,
+                                  tl_app_utc_monotonic_now, NULL,
+                                  HAL_GetUIDw0() ^ HAL_GetUIDw1() ^ HAL_GetUIDw2());
+        tl_utc_arm_trace_reset();
+        utc_setup_last_trust = utc_setup_session.runtime.service.trust.state;
+        tl_nextion_stm32_set_service_line_callback(tl_app_utc_setup_line, NULL);
+    }
+#endif
+#if TL_ENABLE_RTC_BOOTSTRAP_COMMISSIONING
+    /* The only reachable bootstrap route begins disabled and requires two
+       debounced long holds.  No button state performs a hardware write. */
+    if (tl_rtc_stm32_make_bootstrap_adapter(&commissioning_rtc_adapter)) {
+        tl_rtc_commissioning_init(&rtc_commissioning,
+                                  tl_app_execute_rtc_commissioning,
+                                  &commissioning_rtc_adapter);
+    }
+#endif
 #if TL_ENABLE_RS485_H2_TEST_MODE
     /* H2 starts passively in RX.  It can only enqueue an answer after a
        complete, CRC-checked request has been read via the public transport. */
@@ -972,6 +1297,25 @@ void tl_app_poll(void) {
     tl_poll_indicator_poll(&poll_indicator, HAL_GetTick());
     tl_nextion_stm32_poll(&ds18b20_service, HAL_GetTick());
     tl_rs485_stm32_poll(tl_microseconds_now());
+#if TL_ENABLE_GALILEOSKY_TX
+    tl_galileosky_delivery_poll(&galileosky_delivery, HAL_GetTick());
+    {
+        const TlGalileoskyDeliveryDiagnostics *diagnostics =
+            tl_galileosky_delivery_diagnostics(&galileosky_delivery);
+        if (diagnostics != NULL) tl_galileosky_delivery_diag_snapshot = *diagnostics;
+    }
+    {
+        TlGalileoskyDeliveryLinkStatus link =
+            tl_galileosky_delivery_link_status(&galileosky_delivery, true, HAL_GetTick());
+        tl_nextion_stm32_publish_galileosky_status(&link, HAL_GetTick());
+    }
+#else
+    {
+        TlGalileoskyDeliveryLinkStatus link =
+            tl_galileosky_delivery_link_status(NULL, false, HAL_GetTick());
+        tl_nextion_stm32_publish_galileosky_status(&link, HAL_GetTick());
+    }
+#endif
 #if TL_ENABLE_RS485_H2_TEST_MODE
     tl_rs485_h2_poll(&rs485_h2_test);
 #endif
@@ -980,8 +1324,32 @@ void tl_app_poll(void) {
        including a completed committed configuration change.  Four captures
        per second bound fresh/stale publication latency to 250 ms without
        copying ten channels in every main-loop iteration. */
-    (void)tl_telemetry_snapshot_store_update(&telemetry_snapshot_store,
-                                              &channel_model, HAL_GetTick());
+    (void)tl_telemetry_snapshot_store_update_cycle(&telemetry_snapshot_store,
+                                                    &channel_model,
+                                                    &measurement_cycle, HAL_GetTick());
+#if !TL_ENABLE_UTC_SETUP_COMMISSIONING
+    /* Runs after DS18B20, display and passive RS-485 servicing. */
+    tl_utc_runtime_poll(&utc_runtime);
+    tl_app_publish_utc_clock();
+#endif
+#if TL_ENABLE_UTC_SETUP_COMMISSIONING
+    {
+        TlUtcRuntimeDiagnostics diagnostics;
+        tl_utc_setup_session_poll(&utc_setup_session);
+        tl_utc_setup_session_get_diagnostics(&utc_setup_session, &diagnostics);
+        if (diagnostics.time.trust_state != utc_setup_last_trust) {
+            utc_setup_last_trust = diagnostics.time.trust_state;
+            tl_nextion_stm32_publish_utc_setup(
+                tl_app_utc_trust_name(utc_setup_last_trust),
+                tl_app_utc_trust_status(utc_setup_last_trust), "", 0U);
+        }
+        tl_app_publish_utc_clock();
+    }
+#endif
+#if TL_ENABLE_RTC_BOOTSTRAP_COMMISSIONING
+    tl_rtc_commissioning_poll(&rtc_commissioning, tl_app_user_button_pressed(),
+                              HAL_GetTick());
+#endif
 #endif
 }
 
@@ -1014,5 +1382,35 @@ bool tl_app_telemetry_snapshot_copy(TlTelemetrySnapshot *out_snapshot) {
 #else
     (void)out_snapshot;
     return false;
+#endif
+}
+
+bool tl_app_telemetry_measurement_copy(TlMeasurementCycleMetadata *out_metadata) {
+#ifdef TL_TARGET_STM32
+    return tl_telemetry_snapshot_store_measurement_copy(&telemetry_snapshot_store,
+                                                        out_metadata);
+#else
+    (void)out_metadata;
+    return false;
+#endif
+}
+
+void tl_app_utc_time_diagnostics(TlUtcRuntimeDiagnostics *diagnostics) {
+    if (diagnostics == NULL) return;
+#if defined(TL_TARGET_STM32) && !TL_ENABLE_UTC_SETUP_COMMISSIONING
+    tl_utc_runtime_get_diagnostics(&utc_runtime, diagnostics);
+#elif defined(TL_TARGET_STM32) && TL_ENABLE_UTC_SETUP_COMMISSIONING
+    tl_utc_setup_session_get_diagnostics(&utc_setup_session, diagnostics);
+#else
+    memset(diagnostics, 0, sizeof(*diagnostics));
+#endif
+}
+
+void tl_app_rtc_commissioning_diagnostics(TlRtcCommissioning *diagnostics) {
+    if (diagnostics == NULL) return;
+#if defined(TL_TARGET_STM32) && TL_ENABLE_RTC_BOOTSTRAP_COMMISSIONING
+    tl_rtc_commissioning_get_diagnostics(&rtc_commissioning, diagnostics);
+#else
+    tl_rtc_commissioning_get_diagnostics(NULL, diagnostics);
 #endif
 }
